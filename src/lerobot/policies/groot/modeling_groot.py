@@ -75,7 +75,7 @@ class GrootPolicy(PreTrainedPolicy):
     def supports_rtc(self) -> bool:
         return True
 
-    def __init__(self, config: GrootConfig, **kwargs):
+    def __init__(self, config: GrootConfig, *, _load_base_weights: bool = True, **kwargs):
         """Initialize Groot policy wrapper."""
         require_package("transformers", extra="groot")
         super().__init__(config)
@@ -83,13 +83,13 @@ class GrootPolicy(PreTrainedPolicy):
         self.config = config
 
         # Initialize GR00T model using ported components
-        self._groot_model = self._create_groot_model()
+        self._groot_model = self._create_groot_model(_load_base_weights)
         self._action_queue_steps = self._resolve_action_queue_steps()
         self._warned_native_relative_rtc_prefix_disabled = False
 
         self.reset()
 
-    def _create_groot_model(self):
+    def _create_groot_model(self, load_weights):
         """Create and initialize the GR00T N1.7 model using the ported components."""
         model_kwargs = {
             "pretrained_model_name_or_path": self.config.base_model_path,
@@ -112,6 +112,7 @@ class GrootPolicy(PreTrainedPolicy):
             **model_kwargs,
             tune_vlln=self.config.tune_vlln,
             transformers_loading_kwargs={"trust_remote_code": self.config.trust_remote_code},
+            load_weights=load_weights,
         )
         backbone = getattr(model, "backbone", None)
         qwen_model = getattr(backbone, "model", None)
@@ -240,6 +241,8 @@ class GrootPolicy(PreTrainedPolicy):
                 local_files_only=local_files_only,
                 revision=revision,
                 strict=strict,
+                # A strict load takes every weight from the checkpoint, else the base fills the missing ones.
+                _load_base_weights=not strict,
                 **kwargs,
             )
 
