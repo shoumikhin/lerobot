@@ -119,6 +119,56 @@ def training_batch():
 
 
 @pytest.mark.parametrize("flags", [{}, DOT_FLAGS], ids=["default", "fasterwam"])
+def test_compiled_action_inference_matches_eager(offline_components, monkeypatch, flags):
+    # compile_action_infer compiles with fullgraph=True, which on PyTorch 2.11 fails when a size is read back
+    # from a tensor. The eager backend skips Inductor; Dynamo tracing alone catches that.
+    compile_fn = torch.compile
+    monkeypatch.setattr(
+        torch, "compile", lambda fn, **kw: compile_fn(fn, backend="eager", fullgraph=kw["fullgraph"])
+    )
+    torch.manual_seed(1234)
+    policy = FastWAMPolicy(tiny_config(dtype=torch.float32, compile_action_infer=True, **flags)).eval()
+    batch, noise = training_batch(), torch.randn(1, 8, 3)
+    with torch.no_grad():
+        compiled = policy.predict_action_chunk(batch, noise=noise)
+        policy.config.compile_action_infer = False
+        eager = policy.predict_action_chunk(batch, noise=noise)
+    torch.testing.assert_close(compiled, eager)
+
+
+def test_exported_policy_takes_noise_as_an_input_and_matches_eager(offline_components):
+    torch.manual_seed(1234)
+    policy = FastWAMPolicy(tiny_config(dtype=torch.float32, **DOT_FLAGS)).eval()
+    batch = training_batch()
+    del batch["action"]
+
+    class Predict(nn.Module):
+        def __init__(self, keys):
+            super().__init__()
+            self.policy = policy
+            self.keys = keys
+
+        def forward(self, *inputs, noise=None):
+            # Rollout batches also carry the task.
+            rollout_batch = dict(zip(self.keys, inputs, strict=True), task="pick up the cube")
+            return self.policy.predict_action_chunk(rollout_batch, noise=noise)
+
+    model, inputs = Predict(list(batch)), tuple(batch.values())
+    noise = torch.randn(1, 8, 3)
+    with torch.no_grad():
+        expected = model(*inputs, noise=noise)
+        program = torch.export.export(model, inputs, kwargs={"noise": noise}, strict=False)
+        assert not program.range_constraints  # no size depends on a tensor
+        torch.testing.assert_close(program.module()(*inputs, noise=noise), expected)
+        other = torch.randn(1, 8, 3)
+        eager_other = model(*inputs, noise=other)
+        assert not torch.equal(eager_other, expected)
+        torch.testing.assert_close(program.module()(*inputs, noise=other), eager_other)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        policy.predict_action_chunk({**batch, "prompt": "pick"}, noise=noise)
+
+
+@pytest.mark.parametrize("flags", [{}, DOT_FLAGS], ids=["default", "fasterwam"])
 @pytest.mark.parametrize(
     "device,dtype",
     [

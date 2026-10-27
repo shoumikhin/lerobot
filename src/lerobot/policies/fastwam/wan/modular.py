@@ -390,7 +390,7 @@ class MoTLayer(nn.Module):
         self,
         name: str,
         x: torch.Tensor,
-        freqs: torch.Tensor | dict[str, torch.Tensor],
+        freqs: torch.Tensor | dict[str, Any],
         t_mod: torch.Tensor,
     ):
         """Build this expert's attention tensors and post-block states for the layer.
@@ -902,7 +902,7 @@ class MoT(nn.Module):
     def prepare_action_kv_context(
         self,
         video_kv_cache: list[dict[str, torch.Tensor]],
-        video_freqs: torch.Tensor | dict[str, torch.Tensor] | None = None,
+        video_freqs: torch.Tensor | dict[str, Any] | None = None,
     ) -> list[dict[str, torch.Tensor]]:
         """Prepare the per-action-layer video K/V context from the prefilled cache.
 

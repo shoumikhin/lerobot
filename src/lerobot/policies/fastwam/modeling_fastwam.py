@@ -313,6 +313,7 @@ class FastWAMPolicy(PreTrainedPolicy):
         Args:
             batch (dict[str, Tensor]): Inference batch with `input_image` or
                 image observation keys, plus `context/context_mask` or `prompt`.
+                A precomputed context is used instead of `task`.
             noise (Tensor | None): Optional starting action sample of shape
                 `[B, action_horizon, action_dim]`. When None, each sample draws it with
                 the seed in `batch["seed"]`, or `config.inference_seed` if the batch has none.
@@ -491,8 +492,11 @@ def _scalar(value: Any) -> Any:
 
 
 def _batch_to_infer_kwargs(batch: dict[str, Tensor], config: FastWAMConfig) -> dict[str, Any]:
+    # LeRobot batches always carry `task`; a precomputed context takes its place. An explicit `prompt` is
+    # kept, so a prompt next to a context still raises in `infer_action`.
+    has_context = batch.get("context") is not None
     return {
-        "prompt": _prompt_from_batch(batch=batch, config=config),
+        "prompt": batch.get("prompt") if has_context else _prompt_from_batch(batch=batch, config=config),
         "input_image": _input_image_from_batch(batch, config),
         "action_horizon": config.action_horizon,
         "proprio": batch.get("proprio", batch.get(OBS_STATE)),
