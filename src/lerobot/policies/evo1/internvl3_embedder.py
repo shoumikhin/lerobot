@@ -156,6 +156,10 @@ class InternVL3Embedder(nn.Module):
             code_revision=revision or code_revision,
             **loading_kwargs,
         ).to(self._requested_device)
+        # Up to max_position_embeddings dynamic RoPE equals default RoPE, and torch.export cannot trace its update.
+        rotary_emb = self.model.language_model.rotary_emb
+        if rotary_emb.rope_type == "dynamic" and max_text_length <= rotary_emb.original_max_seq_len:
+            rotary_emb.rope_type = "default"
 
         checkpoint_image_size = getattr(self.model.config.vision_config, "image_size", None)
         if isinstance(checkpoint_image_size, (list, tuple)):
@@ -332,7 +336,7 @@ class InternVL3Embedder(nn.Module):
             max_length=self.max_text_length,
         ).to(self.device)
         input_ids = model_inputs["input_ids"]
-        if input_ids.shape[1] >= self.max_text_length:
+        if input_ids.shape[1] >= self.max_text_length and not torch.compiler.is_exporting():
             # Truncation cuts from the right, so text is dropped before image placeholders — but a
             # large max_views * image_seq_length budget can still eat into them. Fail loudly instead
             # of letting the VLM crash on a placeholder/vision-feature count mismatch.

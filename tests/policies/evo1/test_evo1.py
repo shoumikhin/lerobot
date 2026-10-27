@@ -23,11 +23,13 @@ from torch import nn
 import lerobot.policies.evo1.evo1_model as evo1_model
 import lerobot.policies.evo1.modeling_evo1 as modeling_evo1
 from lerobot.configs.types import FeatureType, PolicyFeature
+from lerobot.policies.evo1 import internvl3_embedder
 from lerobot.policies.evo1.configuration_evo1 import Evo1Config
 from lerobot.policies.evo1.flow_matching import FlowmatchingActionHead
 from lerobot.policies.evo1.internvl3_embedder import (
     IMAGENET_MEAN,
     IMAGENET_STD,
+    InternVL3Embedder,
     _batched_pixel_values,
 )
 from lerobot.policies.evo1.processor_evo1 import (
@@ -887,6 +889,35 @@ def test_flowmatching_rejects_out_of_range_embodiment_ids():
         )
 
 
+def test_flowmatching_head_with_several_embodiments_exports():
+    head = make_flowmatching_head(num_categories=2).eval()
+    gen = torch.Generator().manual_seed(0)
+    inputs = (
+        torch.randn(2, 4, EMBED_DIM, generator=gen),
+        torch.randn(2, STATE_DIM, generator=gen),
+        torch.tensor([0, 1]),
+        torch.rand(2, CHUNK_SIZE, ACTION_DIM, generator=gen),
+    )
+    action_mask = torch.ones(2, ACTION_DIM, dtype=torch.bool)
+
+    class GetAction(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.head = head
+
+        def forward(self, tokens, state, embodiment_id, noise):
+            return self.head.get_action(
+                tokens, state=state, embodiment_id=embodiment_id, action_mask=action_mask, noise=noise
+            )
+
+    model = GetAction()
+    exported = torch.export.export(model, inputs, strict=False).module()
+    assert torch.equal(exported(*inputs), model(*inputs))
+    # An exported program leaves out the range check, but it does not wrap a negative id around.
+    with pytest.raises(IndexError):
+        exported(*inputs[:2], torch.tensor([0, -1]), inputs[3])
+
+
 def test_evo1_batched_pixel_values_shape_and_zero_padding():
     torch.manual_seed(0)
     batch_size, image_size, max_views = 2, 448, 3
@@ -910,3 +941,63 @@ def test_evo1_batched_pixel_values_shape_and_zero_padding():
     assert not torch.allclose(
         grouped[:, 0], expected_pad.expand(batch_size, 3, image_size, image_size), atol=1e-3
     )
+
+
+def test_internvl3_embedder_exports_a_prompt_that_fills_max_text_length(monkeypatch):
+    transformers = pytest.importorskip("transformers")
+    config = transformers.InternVLConfig(
+        text_config={
+            "model_type": "qwen2",
+            "vocab_size": 8,
+            "hidden_size": 16,
+            "intermediate_size": 16,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "max_position_embeddings": 8,
+            "rope_parameters": {"rope_type": "dynamic", "factor": 2.0, "rope_theta": 1e6},
+        },
+        vision_config={
+            "hidden_size": 16,
+            "intermediate_size": 16,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "image_size": 28,
+            "patch_size": 14,
+        },
+        image_token_id=7,
+        image_seq_length=1,
+    )
+    torch.manual_seed(0)
+    model = transformers.InternVLModel(config).eval()
+
+    class Tokenizer:  # one id per image placeholder, then one per word
+        def convert_tokens_to_ids(self, token):
+            return 7
+
+        def __call__(self, prompts, *, max_length, **kwargs):
+            words = [prompt.rsplit("\n", 1)[-1].split() for prompt in prompts]
+            ids = torch.tensor([([7, 7] + [3] * len(row))[:max_length] for row in words])
+            return transformers.BatchEncoding({"input_ids": ids, "attention_mask": torch.ones_like(ids)})
+
+    monkeypatch.setattr(internvl3_embedder.AutoTokenizer, "from_pretrained", lambda *a, **k: Tokenizer())
+    monkeypatch.setattr(internvl3_embedder.AutoModel, "from_pretrained", lambda *a, **k: model)
+
+    class Embed(nn.Module):
+        def __init__(self, max_text_length):
+            super().__init__()
+            self.embedder = InternVL3Embedder(
+                device="cpu", image_size=28, num_language_layers=None, max_text_length=max_text_length
+            )
+
+        def forward(self, images):
+            masks, prompts = torch.tensor([[True, False]] * 2), ["pick up the red cube"] * 2
+            return self.embedder.get_fused_image_text_embedding_batched([images], masks, prompts)[0]
+
+    images = torch.rand(2, 3, 28, 28)
+    # Past max_position_embeddings dynamic RoPE rescales its frequencies, so longer prompts keep it.
+    expected = Embed(max_text_length=9)(images)
+    assert model.language_model.rotary_emb.rope_type == "dynamic"
+    embed = Embed(max_text_length=7)
+    assert torch.equal(embed(images), expected)
+    assert torch.equal(torch.export.export(embed, (images,), strict=False).module()(images), expected)
