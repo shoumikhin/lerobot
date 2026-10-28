@@ -86,7 +86,11 @@ from .scores import (
     merge_scores,
     push_scores_to_hub,
 )
-from .storage import register_dataset_reader
+from .storage import (
+    is_bucket_root,
+    load_dataset_metadata,
+    register_dataset_reader,
+)
 from .streaming_dataset import StreamingLeRobotDataset
 from .streaming_sidecar import (
     SIDECAR_REPO_BRANCH,
@@ -198,6 +202,8 @@ __all__ = [
     "reencode_dataset",
     "reencode_video",
     "register_dataset_reader",
+    "is_bucket_root",
+    "load_dataset_metadata",
     "remove_feature",
     "render_message_turns",
     "render_sample",
