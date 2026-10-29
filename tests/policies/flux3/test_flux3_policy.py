@@ -430,15 +430,15 @@ def test_timestep_sampler_and_augmentation():
 
 def test_cosmos_unipc_schedule_and_solver():
     sigmas, ticks = sampling.cosmos_unipc_schedule(4, 5.0)
-    assert ticks.tolist() == [999, 937, 833, 624]
+    assert ticks == [999, 937, 833, 624]
     assert sigmas.shape == (5,) and sigmas[-1] == 0 and sigmas[0] > 0.999
     x0 = {"x_video": torch.randn(1, 6, 2), "x_a": torch.randn(1, 3, 2)}
     torch.manual_seed(0)
     samples = {k: torch.randn_like(v) for k, v in x0.items()}
-    tick_list = ticks.tolist()
+    times = [tick / 1000 for tick in ticks]
 
-    def predict(s, tick):  # a perfect velocity model of one sample
-        sigma = sigmas[tick_list.index(int(tick))]
+    def predict(s, t):  # a perfect velocity model of one sample
+        sigma = sigmas[times.index(t)]
         return {k: (s[k] - x0[k]) / sigma for k in s}
 
     out = sampling.cosmos_unipc_order2(samples, predict, n_steps=4, shift=5.0)
@@ -680,6 +680,65 @@ def test_policy_single_layout_relative_actions_and_cfg_one(fake_vae):
     }
     loss, info = policy.forward(batch)
     assert torch.isfinite(loss) and info["n_valid_windows"] == 2
+
+
+def test_euler_steps_follow_the_shifted_schedule():
+    def velocity(samples, t):  # a stand-in for the DiT
+        return {"x": samples["x"] * t}
+
+    x = torch.randn(4)
+    # dx/dt = x * t. One step from t=1 to 0 gives 0. Two steps give 3x/8, or 21x/64 where shift 3 moves the middle
+    # step from 0.5 to 0.75.
+    for n_steps, alpha, factor in ((1, 1.0, 0.0), (2, 1.0, 3 / 8), (2, 3.0, 21 / 64)):
+        out = sampling.euler({"x": x}, velocity, n_steps=n_steps, alpha=alpha)["x"]
+        torch.testing.assert_close(out, x * factor)
+
+
+def test_exported_policy_takes_its_noise_as_inputs_and_leaves_eager_inference_intact(fake_vae):
+    policy = Flux3Policy(single_config(num_inference_steps=2)).eval()
+    # FLUX.3 starts its last layer at zero, which would leave the noise as it is.
+    nn.init.normal_(policy.dit.final_layer[policy.modality].linear.weight, std=0.02)
+    twin = Flux3Policy(single_config(num_inference_steps=2)).eval()
+    twin.load_state_dict(policy.state_dict())
+    cfg, gen = policy.config, torch.Generator().manual_seed(3)
+    images, state = torch.rand(1, 3, 64, 96, generator=gen), torch.rand(1, 6, generator=gen)
+    n_pred = policy.packer.predicted_latent_frames(cfg)
+
+    def draw_noise():
+        return {
+            "noise": torch.randn(1, cfg.action_dim, cfg.chunk_size, generator=gen),
+            "video_noise": torch.randn(1, packing.LATENT_CHANNELS, n_pred, *cfg.latent_hw, generator=gen),
+        }
+
+    class Predict(nn.Module):
+        def __init__(self, policy, task="stack the cubes"):
+            super().__init__()
+            self.policy = policy
+            self.task = task
+
+        def forward(self, images, state, noise=None, video_noise=None):
+            batch = {"observation.images.top": images, OBS_STATE: state, "task": [self.task]}
+            return self.policy.predict_action_chunk(batch, noise=noise, video_noise=video_noise)
+
+    model, noise = Predict(policy), draw_noise()
+    expected = Predict(twin)(images, state, **noise)
+    assert torch.equal(model(images, state, **noise), expected)
+    unipc = torch.export.export(model, (images, state), kwargs=noise, strict=False)
+    assert torch.equal(unipc.module()(images, state, **noise), expected)
+    # The Euler sampler exports too, also before an eager call has run it.
+    policy.config.sampler = twin.config.sampler = "euler"
+    euler = torch.export.export(model, (images, state), kwargs=noise, strict=False)
+    expected = Predict(twin)(images, state, **noise)
+    assert torch.equal(euler.module()(images, state, **noise), expected)
+    assert not unipc.range_constraints and not euler.range_constraints  # the timesteps are constants
+    for key, other in draw_noise().items():
+        changed = {**noise, key: other}
+        eager = model(images, state, **changed)
+        assert not torch.equal(eager, expected)
+        assert torch.equal(euler.module()(images, state, **changed), eager)
+    # Eager inference after export still matches the untouched copy, for a new task too.
+    new_task = Predict(policy, "a new task")(images, state, **noise)
+    assert torch.equal(new_task, Predict(twin, "a new task")(images, state, **noise))
 
 
 def test_gripper_flip_is_applied_symmetrically(fake_vae):
