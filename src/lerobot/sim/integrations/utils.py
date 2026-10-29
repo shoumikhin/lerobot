@@ -15,14 +15,11 @@
 """Helpers shared by simulator integrations."""
 
 from collections.abc import Mapping, Sequence
-from typing import Any
 
 import numpy as np
 
+from lerobot.lerobot_types import RobotObservation as RobotObservation
 from lerobot.utils.constants import OBS_ENV_STATE, OBS_IMAGE, OBS_IMAGES, OBS_STATE, OBS_STR
-
-# Same as lerobot.lerobot_types.RobotObservation, redefined here so integrations don't import torch.
-RobotObservation = dict[str, Any]
 
 
 def canonical_observation(
