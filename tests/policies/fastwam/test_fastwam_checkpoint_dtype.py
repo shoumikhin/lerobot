@@ -220,6 +220,23 @@ def test_public_dtype_train_infer_and_checkpoint(offline_components, tmp_path, f
     assert loaded.config.dtype == dtype
 
 
+def test_the_recorded_device_follows_device_moves(offline_components):
+    policy = FastWAMPolicy(tiny_config(dtype=torch.float32))
+    core = policy.model
+    # Stand-ins for the frozen VAE and text encoder, which the core moves itself. Meta stands in for a GPU.
+    object.__setattr__(core, "vae", nn.Linear(2, 2))
+    object.__setattr__(core, "text_encoder", nn.Linear(2, 2))
+    for device, move in (("meta", lambda: policy.to("meta")), ("cpu", lambda: policy.to_empty(device="cpu"))):
+        move()
+        assert {core.device, core.vae.weight.device, core.text_encoder.weight.device} == {
+            torch.device(device)
+        }
+    # FSDP2 CPU offload puts the weights back on the CPU whenever the model moves.
+    core.mot._apply = lambda fn, recurse=True: core.mot
+    policy.to("meta")
+    assert core.device == torch.device("meta")
+
+
 def test_cli_backbone_conversion_loads_weights_and_trains(offline_components, tmp_path, monkeypatch):
     torch.manual_seed(7)
     original = FastWAMPolicy(tiny_config(dtype=torch.float32))
