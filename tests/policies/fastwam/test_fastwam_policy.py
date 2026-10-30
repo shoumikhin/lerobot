@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -38,6 +39,7 @@ from lerobot.processor import (
     UnnormalizerProcessorStep,
 )
 from lerobot.utils.constants import ACTION, OBS_STATE
+from lerobot.utils.feature_spec import FeatureSpec
 
 
 class FakeFastWAMCore(nn.Module):
@@ -715,3 +717,22 @@ def test_vae_adapter_empty_build_encode_decode_shapes():
 
     # list input is accepted and equals the batched path
     assert torch.equal(vae.encode([video[0]]), latents)
+
+
+def test_chunk_serving_declares_the_horizon_and_accepts_any_camera_size(monkeypatch):
+    monkeypatch.setattr(FastWAMPolicy, "_build_core_model", lambda self, config: FakeFastWAMCore())
+    policy = FastWAMPolicy(FastWAMConfig(action_dim=3, proprio_dim=2, n_action_steps=2, base_model_id=None))
+    spec = policy.chunk_inference_spec()
+    assert (spec.prediction_steps, spec.execution_steps) == (32, 2)
+    camera = FeatureSpec(
+        "observation.images.image", (480, 640, 3), "uint8", kind="rgb", semantics="RGB pixels"
+    )
+    state = FeatureSpec(OBS_STATE, (2,), "float32", semantics="joint positions")
+    policy.validate_chunk_input_features((camera, state))
+    with pytest.raises(ValueError, match="RGB feature shape"):
+        policy.validate_chunk_input_features((replace(camera, kind="tensor"), state))
+    with pytest.raises(ValueError, match="names must exactly match"):
+        policy.validate_chunk_input_features((camera, state, replace(camera, name="extra")))
+    policy.config.n_obs_steps = 2
+    with pytest.raises(ValueError, match="n_obs_steps=1"):
+        policy.chunk_inference_spec()

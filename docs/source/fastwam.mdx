@@ -106,6 +106,8 @@ lerobot-rollout \
   --policy.path=your-org/fastwam-real-robot
 ```
 
+FastWAM has no Real-Time Chunking. To predict in a background thread, add `--inference.type=rtc --inference.rtc.enabled=false`.
+
 ## Configuration Notes
 
 ### Image Features
@@ -159,7 +161,7 @@ remains available on unsupported PyTorch or accelerator configurations.
 
 ### Predicted Video
 
-`--policy.return_predicted_video=true` makes `select_action` also return the predicted camera frames, shown by `lerobot-rollout --display_data=true`. Actions are unchanged. It adds a video denoising pass and a VAE decode per chunk.
+`--policy.return_predicted_video=true` makes `select_action` also return the predicted camera frames, shown by `lerobot-rollout --display_data=true` with the default synchronous engine. Actions are unchanged. It adds a video denoising pass and a VAE decode per chunk.
 
 ### LIBERO Action Toggle
 
