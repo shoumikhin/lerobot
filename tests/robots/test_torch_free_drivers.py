@@ -28,7 +28,7 @@ _LOAD = f"""
 import importlib, pkgutil
 import lerobot.robots, lerobot.teleoperators
 import lerobot.scripts.lerobot_find_joint_limits, lerobot.scripts.lerobot_setup_motors
-import lerobot.utils.action_interpolator
+import lerobot.utils.action_interpolator, lerobot.utils.rollout_status
 for package in (lerobot.robots, lerobot.teleoperators):
     for module in pkgutil.iter_modules(package.__path__, package.__name__ + "."):
         if not module.name.endswith({_NEED_TORCH}):
