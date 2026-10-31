@@ -65,6 +65,8 @@ from ..common.flow_matching import (
     sample_beta,
     sample_noise,
 )
+from ..common.input_checks import check_input
+from ..common.qwen_vision import FixedImageGrid, marked_token_positions, qwen_image_rope_positions
 from ..pretrained import PreTrainedPolicy
 from ..utils import log_model_loading_keys, populate_queues
 from .configuration_wall_x import WallXConfig
@@ -1094,6 +1096,7 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
         re_generate: bool = False,
         *,
         noise: torch.Tensor | None = None,
+        vision_grid: FixedImageGrid | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """
@@ -1134,6 +1137,9 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
             re_generate (bool, optional): Whether to use sampling for regeneration
             noise (torch.Tensor, optional): Starting sample for diffusion mode, shape
                 (batch_size, pred_horizon, action_dim). Drawn from a standard normal when None.
+            vision_grid (FixedImageGrid, optional): ``FixedImageGrid.build(self.visual, image_grid_thw)``.
+                The vision tower and, unless ``position_ids`` are given, the rope positions then run from it,
+                without reading ``image_grid_thw`` on the host, as ``torch.export`` needs
             **kwargs: Additional keyword arguments
 
         Returns:
@@ -1171,15 +1177,21 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
             # Process image embeddings
             if pixel_values is not None:
                 pixel_values = pixel_values.type(self.visual.dtype)
-                image_embeds = self.visual(pixel_values, grid_thw=image_grid_thw).pooler_output
-                n_image_tokens = (input_ids == self.config.image_token_id).sum().item()
+                tower_inputs = {}
+                if vision_grid is not None:
+                    vision_grid.check(image_grid_thw)
+                    tower_inputs = vision_grid.tower_inputs
+                image_embeds = self.visual(
+                    pixel_values, grid_thw=image_grid_thw, **tower_inputs
+                ).pooler_output
+                n_image_tokens = (input_ids == self.config.image_token_id).sum()
                 n_image_features = image_embeds.shape[0]
 
                 # Validate image token and feature count match
-                if n_image_tokens != n_image_features:
-                    raise ValueError(
-                        f"Image features and image tokens do not match: tokens: {n_image_tokens}, features {n_image_features}"
-                    )
+                check_input(
+                    n_image_tokens == n_image_features,
+                    lambda: f"Image features and image tokens do not match: tokens: {n_image_tokens}, features {n_image_features}",
+                )
 
                 mask = input_ids == self.config.image_token_id
                 mask_unsqueezed = mask.unsqueeze(-1)
@@ -1216,13 +1228,29 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
                     raise ValueError("proprioception requires agent_pos_mask.")
                 proprioception = proprioception.to(inputs_embeds.device).to(inputs_embeds.dtype)
                 agent_pos_mask = agent_pos_mask.to(inputs_embeds.device).to(inputs_embeds.dtype)
+            # Text and fast embed the state in `generate`, so only diffusion reads this embedding.
+            if proprioception is not None and predict_mode == "diffusion":
                 proprio_embed = self.action_preprocessor.proprioception_proj(
                     proprioception,
                     agent_pos_mask,
                 )
                 proprioception_mask = input_ids == self.action_token_id_set["propri_token_id"]
-                proprio_embed = proprio_embed.to(torch.bfloat16)
-                inputs_embeds[proprioception_mask] = proprio_embed.reshape(-1, inputs_embeds.shape[-1])
+                # masked_scatter would silently drop extra state rows, so check the rows and every sample's
+                # state tokens.
+                if proprio_embed.shape[0] != batch_size:
+                    raise ValueError(
+                        f"Proprioception has {proprio_embed.shape[0]} samples but input_ids has {batch_size}."
+                    )
+                tokens_per_sample = proprio_embed.shape[1:-1].numel()
+                check_input(
+                    proprioception_mask.sum(dim=1) == tokens_per_sample,
+                    f"Proprioception features and state tokens do not match: each sample needs "
+                    f"{tokens_per_sample} state tokens.",
+                )
+                inputs_embeds = inputs_embeds.masked_scatter(
+                    proprioception_mask.unsqueeze(-1).expand_as(inputs_embeds),
+                    proprio_embed.reshape(-1, inputs_embeds.shape[-1]).to(inputs_embeds.dtype),
+                )
 
             if attention_mask is not None:
                 attention_mask = attention_mask.to(inputs_embeds.device)
@@ -1230,8 +1258,12 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
         # Calculate RoPE position IDs if not provided
         # Note: Cannot calculate rope deltas with 4D attention mask. TODO: Fix this limitation
         if position_ids is None and (attention_mask is None or attention_mask.ndim == 2):
+            if vision_grid is not None:
+                position_ids = qwen_image_rope_positions(
+                    input_ids, attention_mask, vision_grid.grid_thw, self.config
+                )
             # Calculate RoPE index once per generation in the pre-fill stage only
-            if (
+            elif (
                 (cache_position is not None and cache_position[0] == 0)
                 or self.rope_deltas is None
                 or (past_key_values is None or past_key_values.get_seq_length() == 0)
@@ -1386,13 +1418,35 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
 
         # Handle diffusion-based action prediction
         if predict_mode == "diffusion":
-            if dof_mask is None:
-                raise ValueError("Diffusion action prediction requires dof_mask.")
+            if dof_mask is None or moe_token_types is None or pred_horizon is None:
+                raise ValueError(
+                    "Diffusion action prediction requires dof_mask, moe_token_types and pred_horizon."
+                )
             # Initialize with random noise
             if noise is None:
                 noise = sample_noise((batch_size, pred_horizon, action_dim), inputs_embeds.device)
+            elif noise.shape != (batch_size, pred_horizon, action_dim):
+                # masked_scatter would put one sample's extra noise rows into the next sample.
+                raise ValueError(
+                    f"noise must have shape {(batch_size, pred_horizon, action_dim)}, got {tuple(noise.shape)}."
+                )
             noisy_action = noise.to(device=inputs_embeds.device, dtype=torch.float32)
             dof_mask = dof_mask.to(inputs_embeds.device).to(torch.float32)
+
+            action_mask = (input_ids == self.action_token_id_set["action_token_id"]).to(inputs_embeds.device)
+            check_input(
+                action_mask.sum(dim=1) == pred_horizon,
+                lambda: f"Expected {pred_horizon} action tokens per sample.",
+            )
+            check_input(
+                moe_token_types.to(action_mask.device) == action_mask,
+                "moe_token_types must mark exactly the action tokens.",
+            )
+            action_positions = marked_token_positions(action_mask, pred_horizon)
+            token_rows = (
+                marked_token_positions(~action_mask, input_ids.shape[1] - pred_horizon),
+                action_positions,
+            )
 
             def step(noisy_action, timestep):
                 """
@@ -1405,9 +1459,6 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
                 Returns:
                     torch.Tensor: Predicted clean action
                 """
-                action_mask = input_ids == self.action_token_id_set["action_token_id"]
-                assert action_mask.any(), "No action token found in input_ids"
-
                 action_embed = self.action_preprocessor.step(
                     timestep=timestep, noisy_action=noisy_action, dof_mask=dof_mask
                 )
@@ -1416,9 +1467,9 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
                 # Ensure action_embed has the correct dtype and device before assignment
                 action_embed = action_embed.to(dtype=inputs_embeds.dtype, device=inputs_embeds.device)
 
-                # Create temporary copy of embeddings (clone preserves dtype)
-                temp_inputs_embeds = inputs_embeds.clone()
-                temp_inputs_embeds[action_mask] = action_embed
+                temp_inputs_embeds = inputs_embeds.masked_scatter(
+                    action_mask.unsqueeze(-1).expand_as(inputs_embeds), action_embed
+                )
 
                 # Forward pass through transformer
                 transformer_outputs = self.model(
@@ -1432,12 +1483,14 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
                     output_attentions=False,
                     output_hidden_states=False,
                     return_dict=True,
+                    moe_token_rows=token_rows,
                 )
 
                 # Extract action predictions from hidden states
                 hidden_states = transformer_outputs.last_hidden_state
-                action_mask = input_ids == self.action_token_id_set["action_token_id"]
-                action_hidden_states = hidden_states[action_mask].to(torch.float32)
+                action_hidden_states = hidden_states.gather(
+                    1, action_positions.unsqueeze(-1).expand(-1, -1, hidden_states.shape[-1])
+                ).to(torch.float32)
                 pred = self.action_preprocessor.action_proj_back(action_hidden_states)
                 return pred.reshape(batch_size, pred_horizon, action_dim)
 
@@ -1980,11 +2033,18 @@ class WallXPolicy(PreTrainedPolicy):
         return require_single_text_output(outputs, policy_name="WALL-X")
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Tensor], *, noise: Tensor | None = None) -> Tensor:
+    def predict_action_chunk(
+        self,
+        batch: dict[str, Tensor],
+        *,
+        noise: Tensor | None = None,
+        vision_grid: FixedImageGrid | None = None,
+    ) -> Tensor:
         """Predict action chunk for evaluation.
 
         `noise` is the optional starting sample of the diffusion mode, shape
-        `(batch_size, chunk_size, max_action_dim)`. It is not used by the fast mode.
+        `(batch_size, chunk_size, max_action_dim)`. `vision_grid`, from `FixedImageGrid.build`, is what the vision
+        tower derives from the batch's image grid, which `torch.export` cannot trace. The fast mode uses neither.
         """
         self.eval()
         self._queues = populate_queues(self._queues, batch, exclude_keys=[ACTION])
@@ -2004,6 +2064,7 @@ class WallXPolicy(PreTrainedPolicy):
                 mode="predict",
                 predict_mode="diffusion",
                 noise=noise,
+                vision_grid=vision_grid,
             )
         elif self.config.prediction_mode == "fast":
             if not isinstance(generation_prompt_ids, Tensor):
