@@ -19,6 +19,7 @@
 import json
 import shutil
 from dataclasses import asdict, dataclass
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import draccus
@@ -329,6 +330,21 @@ def test_forward_matches_pi05_when_language_losses_are_off():
         # A failure must not leave 13 GB of weights on the GPU for the tests that run after it.
         del pi05, fineart
         torch.cuda.empty_cache()
+
+
+def test_pi05_base_checkpoint_keeps_fresh_proprio_memory_projection():
+    policy = FineARTVLAPolicy.__new__(FineARTVLAPolicy)
+    torch.nn.Module.__init__(policy)
+    policy.config = SimpleNamespace(use_proprioceptive_memory=True)
+    policy.model = torch.nn.Module()
+    policy.model.proprio_history_proj = torch.nn.Linear(4, 8)
+    learned = torch.zeros(8)
+
+    state_dict = policy._convert_openpi_state_dict({"proprio_history_proj.bias": learned})
+
+    fresh = policy.model.proprio_history_proj.weight
+    expected = {"model.proprio_history_proj.weight": fresh, "model.proprio_history_proj.bias": learned}
+    torch.testing.assert_close(dict(state_dict), expected)
 
 
 class _TinyPolicy(torch.nn.Module):
