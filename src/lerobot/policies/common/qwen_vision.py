@@ -14,19 +14,71 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared pieces for running transformers Qwen-VL models under `torch.export` on a fixed image grid."""
+"""Shared pieces for running transformers Qwen-VL models under `torch.export` on a fixed image grid.
 
-from typing import TYPE_CHECKING
+A Qwen-VL vision tower turns the image grid (`image_grid_thw`) into Python ints on every call, which `torch.export`
+cannot trace. A robot's cameras keep their sizes, so what the tower derives from the grid can be computed once, in
+eager mode. `FixedImageGrid` holds it, and the tower takes it by keyword instead of computing it.
+
+```python
+grid = FixedImageGrid.build(visual, batch["image_grid_thw"])
+# `Predict` holds the policy; its forward calls policy.predict_action_chunk(batch, noise=noise, vision_grid=grid)
+with torch.no_grad():
+    program = torch.export.export(Predict(), (noise, *tensors), strict=False)
+```
+
+Decompose a program with `program.run_decompositions()` before you save or lower it.
+"""
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Self
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 
 from lerobot.utils.import_utils import _transformers_available
 
 if TYPE_CHECKING or _transformers_available:
     from transformers import PretrainedConfig
+    from transformers.exporters.utils import precompute_export_inputs
 else:
     PretrainedConfig = None
+    precompute_export_inputs = None
+
+
+@dataclass
+class FixedImageGrid:
+    """An image grid, and what a vision tower derives from it: `visual(pixel_values, None, **grid.tower_inputs)`.
+
+    Nothing in it depends on the tower's weights, so it stays right when they change.
+    """
+
+    grid_thw: list[list[int]]
+    tower_inputs: dict[str, Any]
+
+    @classmethod
+    def build(cls, visual: nn.Module, grid_thw: Tensor) -> Self:
+        """Compute what `visual` derives from `grid_thw`; this reads the grid on the host."""
+        inputs: dict[str, Any] = {"grid_thw": grid_thw}
+        precompute_export_inputs(visual, inputs)
+        del inputs["grid_thw"]
+        return cls(
+            grid_thw=grid_thw.tolist(),
+            tower_inputs={
+                # The attention reads its chunk lengths back as Python ints, which `torch.export` cannot trace for a
+                # tensor. A NumPy array gives them without a trace.
+                name: value.cpu().numpy() if name.endswith("seqlens") else value.to(visual.device)
+                for name, value in inputs.items()
+                if value is not None
+            },
+        )
+
+    def check(self, image_grid_thw: Tensor | None) -> None:
+        """Refuse a batch whose images have other sizes than this grid. A program leaves the check out."""
+        if image_grid_thw is None or torch.compiler.is_exporting():
+            return
+        if (given := image_grid_thw.tolist()) != self.grid_thw:
+            raise ValueError(f"The vision grid is for images of {self.grid_thw}, but the batch has {given}.")
 
 
 def qwen_image_rope_positions(
