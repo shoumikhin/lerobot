@@ -24,6 +24,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
+import numpy as np
 import pytest
 import torch
 from safetensors import safe_open
@@ -31,10 +32,12 @@ from safetensors.torch import load_file, save_file
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode
 
+from lerobot.common.control_utils import predict_action
 from lerobot.configs import parser
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.train import TrainPipelineConfig
 from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature
+from lerobot.inference import FeatureSpec, ObservationSnapshot, PolicyRunner, RTCInferenceEngine
 from lerobot.optim.ema import EMA, ConstantEMAConfig
 from lerobot.optim.schedulers import FrozenWarmupConstantSchedulerConfig
 from lerobot.policies import factory
@@ -57,6 +60,8 @@ from lerobot.policies.flux3.f3.wiring import (
     remap_shared_action_keys,
 )
 from lerobot.policies.flux3.utils import grid_shape
+from lerobot.policies.rtc.configuration_rtc import RTCConfig
+from lerobot.processor import bind_relative_anchor
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.import_utils import _peft_available
 from tests.policies.flux3.helpers import (
@@ -941,15 +946,74 @@ def test_peft_requires_saved_base_and_round_trips(fake_vae, tmp_path, monkeypatc
     assert torch.equal(wrapped.predict_action_chunk(obs), restored.predict_action_chunk(obs))
 
 
-def test_unsupported_relative_execution_and_rtc_arguments_fail_early(fake_vae):
-    policy = Flux3Policy(single_config(use_relative_actions=True))
+def test_rtc_arguments_fail_early(fake_vae):
+    policy = Flux3Policy(single_config())
     assert not policy.supports_rtc()
-    with pytest.raises(NotImplementedError, match="relative-action execution requires RTC"):
-        policy.select_action({})
-    absolute = Flux3Policy(single_config())
-    for method in (absolute.select_action, absolute.predict_action_chunk):
+    for method in (policy.select_action, policy.predict_action_chunk):
         with pytest.raises(NotImplementedError, match="RTC inference arguments"):
             method({}, inference_delay=1, prev_chunk_left_over=None)
+
+
+def test_chunk_serving_takes_frame_checkpoints(fake_vae):
+    names = [*(f"joint_{i}" for i in range(7)), "gripper"]
+    relative = {"n_action_steps": 8, "use_relative_actions": True}
+    spec = Flux3Policy(droid_config(**relative, action_feature_names=names)).chunk_inference_spec()
+    assert (spec.prediction_steps, spec.execution_steps) == (32, 8)
+    with pytest.raises(ValueError, match="trained without action names"):
+        Flux3Policy(droid_config(**relative)).chunk_inference_spec()
+    with pytest.raises(ValueError, match="requires frame conditioning"):
+        Flux3Policy(task_config()).chunk_inference_spec()
+
+
+def test_predict_action_keeps_the_state_of_a_relative_chunk(fake_vae):
+    cfg = single_config(use_relative_actions=True)
+    policy, processors = Flux3Policy(cfg), make_flux3_pre_post_processors(cfg)
+    observation = {"observation.images.top": np.zeros((64, 96, 3), dtype=np.uint8)}
+    actions = []
+    for state in (1, 2):
+        observation[OBS_STATE] = np.full(6, state, dtype=np.float32)
+        actions.append(predict_action(observation, policy, torch.device("cpu"), *processors, use_amp=False))
+    first = {"observation.images.top": torch.zeros(1, 3, 64, 96), OBS_STATE: torch.ones(1, 6)}
+    torch.testing.assert_close(torch.cat(actions), 1 + policy.predict_action_chunk(first)[0, :2])
+
+
+def test_asynchronous_engine_does_not_copy_a_relative_policy(fake_vae, monkeypatch):
+    cfg = single_config(use_relative_actions=True, action_feature_names=[f"joint_{i}" for i in range(6)])
+    policy, processors = Flux3Policy(cfg), make_flux3_pre_post_processors(cfg)
+    bind_relative_anchor(policy, processors[0])  # as lerobot-rollout does
+    monkeypatch.setattr(Flux3Policy, "__deepcopy__", lambda *_: pytest.fail("policy copied"), raising=False)
+    robot = SimpleNamespace(robot_type="test", action_features={})
+    RTCInferenceEngine(policy, *processors, robot, RTCConfig(enabled=False), {}, "sort", fps=15, device="cpu")
+
+
+def test_frame_checkpoint_serves_through_the_policy_runner(fake_vae):
+    cams = {
+        "observation.images.a": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 48, 64)),
+        "observation.images.b": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 32, 32)),
+    }
+    cfg = single_config(
+        n_action_steps=4,
+        input_features={**cams, OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(6,))},
+        camera_layout="grid",
+    )
+    cameras = tuple(
+        FeatureSpec(key, (*feature.shape[1:], 3), "uint8", kind="rgb", semantics="camera")
+        for key, feature in cams.items()
+    )
+    runner = PolicyRunner(
+        Flux3Policy(cfg),
+        *make_flux3_pre_post_processors(cfg),
+        action_interval=1 / 15,
+        features=(*cameras, FeatureSpec(OBS_STATE, (6,), "float32", semantics="joints")),
+        action_feature=FeatureSpec(ACTION, (6,), "float32", semantics="joints"),
+    )
+    frames = {camera.name: np.zeros(camera.shape, dtype=np.uint8) for camera in cameras}
+    chunk = runner.predict(
+        ObservationSnapshot(
+            features={**frames, OBS_STATE: np.zeros(6, dtype=np.float32)}, capture_time=0.0, task="sort"
+        )
+    )
+    assert chunk.canonical_actions.shape == (4, 6) and torch.isfinite(chunk.canonical_actions).all()
 
 
 def test_lora_update_ema_resume_and_reload(tmp_path, fake_vae):

@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 from lerobot.lerobot_types import PolicyAction, RobotAction
 from lerobot.processor import (
     PolicyProcessorPipeline,
+    bind_relative_anchor,
     policy_output_to_transition,
     transition_to_policy_action,
 )
@@ -79,6 +80,8 @@ def predict_action(
         A `torch.Tensor` containing the predicted action, ready for the robot.
     """
     observation = copy(observation)
+    # On every call, because this helper has no setup. Binding again changes nothing.
+    bind_relative_anchor(policy, preprocessor)
     with (
         torch.inference_mode(),
         torch.autocast(device_type=device.type) if device.type == "cuda" and use_amp else nullcontext(),

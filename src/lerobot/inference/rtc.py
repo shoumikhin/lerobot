@@ -179,6 +179,9 @@ class RTCInferenceEngine(InferenceEngine):
         self._reset_pending = False
         self._hold = HoldState()
         self._active_query_generation = 0
+        # Chunks never use `select_action`'s queue, and a copy of a bound step would copy the policy too.
+        for step in preprocessor.get_steps(RelativeActionsProcessorStep):
+            step.bind_action_queue(None)
         self._language_preprocessor = deepcopy(preprocessor)
         if getattr(robot_wrapper, "supports_command_hold", False) or getattr(
             robot_wrapper, "supports_position_hold", False
