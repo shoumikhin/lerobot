@@ -27,12 +27,14 @@ from torch import nn
 pytest.importorskip("transformers")
 
 from lerobot.configs.types import FeatureType, PolicyFeature
+from lerobot.policies.common.qwen_vision import FixedImageGrid
 from lerobot.policies.eo1.configuration_eo1 import EO1Config
 from lerobot.policies.eo1.modeling_eo1 import EO1Policy
-from lerobot.policies.eo1.processor_eo1 import make_eo1_pre_post_processors
+from lerobot.policies.eo1.processor_eo1 import EO1QwenProcessorStep, make_eo1_pre_post_processors
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.processor import RenderRuntimeMessagesStep, RenderTrainingMessagesStep
 from lerobot.utils.constants import ACTION, OBS_STATE, QUERY_KIND, QUERY_TEXT
+from tests.policies.common.fixed_grid_checks import data_dependent_nodes, export_prediction
 
 HIDDEN_SIZE = 8
 STATE_DIM = 4
@@ -525,7 +527,7 @@ def test_training_and_generation_share_state_conditioned_prefix(query_kind, incl
     assert runtime["target_message_indices"] == [[]]
 
 
-def test_real_qwen_generation_uses_projected_state_and_cached_image_prefix(monkeypatch):
+def make_tiny_qwen_backbone(vision_depth: int = 1):
     from transformers import Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration
 
     qwen_config = Qwen2_5_VLConfig(
@@ -542,7 +544,7 @@ def test_real_qwen_generation_uses_projected_state_and_cached_image_prefix(monke
             "pad_token_id": 0,
         },
         vision_config={
-            "depth": 1,
+            "depth": vision_depth,
             "hidden_size": 32,
             "intermediate_size": 64,
             "num_heads": 4,
@@ -558,7 +560,11 @@ def test_real_qwen_generation_uses_projected_state_and_cached_image_prefix(monke
         vision_start_token_id=41,
         vision_end_token_id=42,
     )
-    backbone = Qwen2_5_VLForConditionalGeneration(qwen_config).eval()
+    return Qwen2_5_VLForConditionalGeneration(qwen_config).eval()
+
+
+def test_real_qwen_generation_uses_projected_state_and_cached_image_prefix(monkeypatch):
+    backbone = make_tiny_qwen_backbone()
     monkeypatch.setattr(
         "lerobot.policies.eo1.modeling_eo1.Qwen2_5_VLForConditionalGeneration.from_pretrained",
         lambda *args, **kwargs: backbone,
@@ -626,3 +632,145 @@ def test_real_qwen_generation_uses_projected_state_and_cached_image_prefix(monke
         torch.testing.assert_close(full_output[:, :7], input_ids)
         torch.testing.assert_close(decoded_tokens, full_output[:, 7:])
         assert decoded_tokens.shape == (1, 3)
+
+
+def test_rollout_processor_reports_how_many_tokens_follow_the_action_tokens(monkeypatch):
+    from lerobot.processor.converters import create_transition
+
+    class LeftPaddedProcessor(DummyTextProcessor):
+        def apply_chat_template(self, messages, **kwargs):
+            assert kwargs["processor_kwargs"]["padding_side"] == "left"
+            prompt = [1, STATE_TOKEN_ID, *[ACTION_TOKEN_ID] * CHUNK_SIZE, 2, 2]
+            input_ids = torch.tensor([[0, *prompt], [1, *prompt]])
+            return {
+                "input_ids": input_ids,
+                "attention_mask": input_ids.ne(0).long(),
+                "pixel_values": torch.zeros(2, 3, 2, 2),
+                "image_grid_thw": torch.ones(2, 3, dtype=torch.long),
+                "mm_token_type_ids": torch.zeros_like(input_ids),
+            }
+
+    monkeypatch.setattr(
+        "lerobot.policies.eo1.processor_eo1.Qwen2_5_VLProcessor.from_pretrained",
+        lambda *args, **kwargs: LeftPaddedProcessor(),
+    )
+    step = EO1QwenProcessorStep()
+    messages = [[{"role": "user", "content": "clear the table"}]] * 2
+    processed = step(create_transition(complementary_data={"messages": messages}))
+
+    # Two tokens follow the action tokens, however much left padding comes before them. Export needs an int.
+    tokens_after_actions = processed["complementary_data"]["tokens_after_actions"]
+    assert isinstance(tokens_after_actions, int) and tokens_after_actions == 2
+
+
+def _sampling_policy_and_batch(monkeypatch):
+    # A second vision block attends by windows, so both attention splits are checked.
+    backbone = make_tiny_qwen_backbone(vision_depth=2)
+    monkeypatch.setattr(
+        "lerobot.policies.eo1.modeling_eo1.Qwen2_5_VLForConditionalGeneration.from_pretrained",
+        lambda *args, **kwargs: backbone,
+    )
+    action_tokens = [ACTION_TOKEN_ID] * CHUNK_SIZE
+    input_ids = torch.tensor([[0, 1, 41, 40, 40, 40, 40, 42, STATE_TOKEN_ID, 10, *action_tokens, 2]])
+    batch = {
+        OBS_STATE: torch.randn(1, STATE_DIM),
+        "input_ids": input_ids,
+        "attention_mask": input_ids.ne(0).long(),
+        "pixel_values": torch.randn(16, 12),
+        "image_grid_thw": torch.tensor([[1, 4, 4]]),
+        "mm_token_type_ids": input_ids.eq(40).int(),
+        "state_token_id": STATE_TOKEN_ID,
+        "action_token_id": ACTION_TOKEN_ID,
+    }
+    return EO1Policy(make_eo1_config()), batch
+
+
+def _grid(policy, batch):
+    return FixedImageGrid.build(policy.model.vlm_backbone.model.visual, batch["image_grid_thw"])
+
+
+def _noise(policy):
+    torch.manual_seed(0)
+    return torch.randn(1, CHUNK_SIZE, policy.config.max_action_dim)
+
+
+def test_sampling_on_a_vision_grid_exports_and_matches_eager(monkeypatch):
+    policy, batch = _sampling_policy_and_batch(monkeypatch)
+    noise = _noise(policy)
+    expected = policy.predict_action_chunk(batch, noise=noise)
+    grid = _grid(policy, batch)
+    batch["tokens_after_actions"] = 1
+    assert torch.equal(policy.predict_action_chunk(batch, noise=noise, vision_grid=grid), expected)
+    # The batch needs no grid of its own then.
+    without = {key: value for key, value in batch.items() if key != "image_grid_thw"}
+    assert torch.equal(policy.predict_action_chunk(without, noise=noise, vision_grid=grid), expected)
+    program, run = export_prediction(policy, batch, noise, vision_grid=grid)
+    torch.testing.assert_close(run(batch), expected, rtol=0, atol=0)
+    assert data_dependent_nodes(program) == []
+    # Another batch of the same shape: other pixels, state and noise, and no padding.
+    ids = batch["input_ids"].clone()
+    ids[0, 0] = 1
+    other = {**batch, "input_ids": ids, "attention_mask": ids.ne(0).long()}
+    other |= {"pixel_values": torch.randn(16, 12), OBS_STATE: torch.randn(1, STATE_DIM)}
+    other_noise = torch.randn_like(noise)
+    other_expected = policy.predict_action_chunk(other, noise=other_noise)
+    torch.testing.assert_close(run(other, other_noise), other_expected, rtol=0, atol=0)
+    # One action token too many, right before the chunk; the action tokens out of one chunk where
+    # `tokens_after_actions` puts it; and a second state token.
+    malformed = {**batch, "input_ids": batch["input_ids"].clone()}
+    malformed["input_ids"][0, 9] = ACTION_TOKEN_ID
+    split = {**batch, "input_ids": batch["input_ids"].clone()}
+    split["input_ids"][0, -2:] = torch.tensor([2, ACTION_TOKEN_ID])
+    two_states = {**batch, "input_ids": batch["input_ids"].clone()}
+    two_states["input_ids"][0, 9] = STATE_TOKEN_ID
+    with pytest.raises(ValueError, match=r"exactly 3 action tokens, got \[4\]"):
+        policy.predict_action_chunk(malformed)
+    with pytest.raises(ValueError, match="Action tokens must form a contiguous chunk"):
+        policy.predict_action_chunk(split)
+    # Past the prompt's start, where Python's slice would count from the end.
+    with pytest.raises(ValueError, match="Action tokens must form a contiguous chunk"):
+        policy.predict_action_chunk({**batch, "tokens_after_actions": 1 + ids.shape[1]})
+    with pytest.raises(ValueError, match="State features and state tokens do not match"):
+        policy.predict_action_chunk(two_states)
+    fewer_images = {**batch, "input_ids": batch["input_ids"].clone()}
+    fewer_images["input_ids"][0, 3] = 1
+    with pytest.raises(ValueError, match="Image features and image tokens do not match"):
+        policy.predict_action_chunk(fewer_images, vision_grid=grid)
+    # As many patches in another shape.
+    with pytest.raises(ValueError, match="The vision grid is for images of"):
+        policy.predict_action_chunk({**batch, "image_grid_thw": torch.tensor([[1, 2, 8]])}, vision_grid=grid)
+    # Samples whose action tokens sit at different places.
+    rows = torch.cat([batch["input_ids"], batch["input_ids"].roll(-1, dims=1)])
+    shifted = {
+        **{key: value for key, value in batch.items() if key != "tokens_after_actions"},
+        OBS_STATE: batch[OBS_STATE].repeat(2, 1),
+        "input_ids": rows,
+        "attention_mask": rows.ne(0).long(),
+        "pixel_values": batch["pixel_values"].repeat(2, 1),
+        "image_grid_thw": batch["image_grid_thw"].repeat(2, 1),
+        "mm_token_type_ids": rows.eq(40).int(),
+    }
+    with pytest.raises(ValueError, match="share the same action token mask"):
+        policy.predict_action_chunk(shifted)
+
+
+def test_sampling_exports_two_left_padded_prompts(monkeypatch):
+    policy, batch = _sampling_policy_and_batch(monkeypatch)
+    # The second prompt has one more text token, after its image, so its image is one position further from
+    # its actions than in the left-padded first prompt.
+    rows = batch["input_ids"].repeat(2, 1)
+    rows[1, :8] = torch.tensor([1, 41, 40, 40, 40, 40, 42, 11])
+    batch = {
+        **batch,
+        OBS_STATE: torch.randn(2, STATE_DIM),
+        "input_ids": rows,
+        "attention_mask": rows.ne(0).long(),
+        "pixel_values": torch.randn(32, 12),
+        "image_grid_thw": batch["image_grid_thw"].repeat(2, 1),
+        "mm_token_type_ids": rows.eq(40).int(),
+        "tokens_after_actions": 1,
+    }
+    noise = torch.randn(2, CHUNK_SIZE, policy.config.max_action_dim)
+    expected = policy.predict_action_chunk(batch, noise=noise)
+    _, run = export_prediction(policy, batch, noise, vision_grid=_grid(policy, batch))
+    torch.testing.assert_close(run(batch), expected, rtol=0, atol=0)
