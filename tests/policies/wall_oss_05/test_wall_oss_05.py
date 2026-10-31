@@ -25,6 +25,7 @@ from safetensors import safe_open
 from torch import nn
 
 from lerobot.configs import FeatureType, PolicyFeature
+from lerobot.policies.common.qwen_vision import FixedImageGrid
 from lerobot.policies.factory import (
     make_policy,
     make_pre_post_processors,
@@ -50,6 +51,7 @@ from lerobot.processor import (
     transition_to_batch,
 )
 from lerobot.utils.constants import ACTION, OBS_STATE
+from tests.policies.common.fixed_grid_checks import data_dependent_nodes, export_prediction
 
 
 @pytest.fixture
@@ -883,6 +885,85 @@ def test_flow_sampling_caches_vision_and_prefix_with_action_parity(batch_size):
             **inputs, action_horizon=2, action_dim=26, num_inference_timesteps=10, noise=noise
         )["predict_action"]
         torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+
+def _tiny_policy():
+    processor = SimpleNamespace(tokenizer=SimpleNamespace(convert_tokens_to_ids=lambda _: 31))
+    torch.manual_seed(19)
+    policy = WallOSS05Policy(_config(chunk_size=2, n_action_steps=2), load_model=False)
+    policy.model = WallOSS05Model(_tiny_native_config(), processor).eval()
+    return policy
+
+
+def _two_image_batch(policy):
+    image = [29, 28, 28, 30]
+    ids = torch.tensor([[0, 0, 4, *image, *image, 6, 31, 31], [4, 5, 4, *image, *image, 6, 31, 31]])
+    batch = {
+        "input_ids": ids,
+        "attention_mask": ids != 0,
+        "pixel_values": torch.randn(32, 24),
+        "image_grid_thw": torch.tensor([[1, 2, 4], [1, 4, 2]] * 2),
+        "moe_token_types": ids == 31,
+        "dof_mask": (torch.arange(26) < 6).expand(2, 2, -1).clone(),
+    }
+    return batch, torch.randn(2, 2, policy.config.max_action_dim)
+
+
+def test_prediction_on_a_vision_grid_exports_and_matches_eager():
+    policy = _tiny_policy()
+    batch, noise = _two_image_batch(policy)
+    ids = batch["input_ids"]
+    expected = policy.predict_action_chunk(batch, noise=noise.clone())
+    # The exported positions equal the eager ones.
+    grid = FixedImageGrid.build(policy.model.visual, batch["image_grid_thw"])
+    eager_positions = policy.model._position_ids(ids, batch["attention_mask"], batch["image_grid_thw"])
+    fixed_positions = policy.model._position_ids(ids, batch["attention_mask"], None, grid)
+    visible = batch["attention_mask"]
+    assert torch.equal(fixed_positions[:, visible], eager_positions[:, visible])
+
+    # The routed QKV projections must get contiguous inputs, as the boolean-mask gather gave them; a strided
+    # width slice changes their matrix multiply bits at real model sizes.
+    contiguous = []
+    attention = policy.model.model.layers[0].self_attn
+    for projection in attention.qkv_proj_experts:
+        projection.register_forward_pre_hook(lambda module, args: contiguous.append(args[0].is_contiguous()))
+    assert torch.equal(policy.predict_action_chunk(batch, noise=noise.clone(), vision_grid=grid), expected)
+    assert contiguous and all(contiguous)
+
+    program, run = export_prediction(policy, batch, noise, vision_grid=grid)
+    torch.testing.assert_close(run(batch), expected, rtol=0, atol=0)
+    assert data_dependent_nodes(program) == []
+    # Another batch of the same shape: other pixels, noise and padding.
+    other_ids = ids.clone()
+    other_ids[0, :3], other_ids[1, :3] = torch.tensor([0, 4, 5]), torch.tensor([0, 0, 4])
+    other = {**batch, "input_ids": other_ids, "attention_mask": other_ids != 0}
+    other["pixel_values"] = torch.randn(32, 24)
+    other_noise = torch.randn_like(noise)
+    other_expected = policy.predict_action_chunk(other, noise=other_noise.clone())
+    torch.testing.assert_close(run(other, other_noise), other_expected, rtol=0, atol=0)
+    # Wrong inputs: a prompt whose last action token is replaced, moe_token_types one token short, an action
+    # token inside the prefix (marked as such), an image token fewer, and moe_token_types that mark a prompt
+    # token instead of the action tokens.
+    malformed = {**batch, "input_ids": ids.clone()}
+    malformed["input_ids"][0, -1] = 6
+    inside = ids.clone()
+    inside[0, 2] = 31
+    inside = {**batch, "input_ids": inside, "moe_token_types": inside == 31}
+    fewer_images = {**batch, "input_ids": ids.clone()}
+    fewer_images["input_ids"][0, 4] = 4
+    wrong_routing = {**batch, "moe_token_types": ids == 4}
+    # As many patches in another shape.
+    turned = {**batch, "image_grid_thw": batch["image_grid_thw"].flip(0)}
+    with pytest.raises(ValueError, match="The vision grid is for images of"):
+        policy.predict_action_chunk(turned, noise=noise.clone(), vision_grid=grid)
+    for wrong, message in (
+        (malformed, "Flow inputs must end"),
+        (inside, "Flow inputs must end"),
+        (wrong_routing, "must mark exactly the action tokens"),
+        (fewer_images, "Image token/features mismatch"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            policy.predict_action_chunk(wrong, noise=noise.clone())
 
 
 @pytest.mark.parametrize("joint", [False, True], ids=["text-only", "joint-text-action"])
