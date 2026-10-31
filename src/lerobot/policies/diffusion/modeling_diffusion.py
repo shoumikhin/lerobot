@@ -61,6 +61,8 @@ class DiffusionPolicy(PreTrainedPolicy):
 
     config_class = DiffusionConfig
     name = "diffusion"
+    # PEFT renames the weights of an adapter with this, as the load hook renames those of a checkpoint.
+    _checkpoint_conversion_mapping = {r"unet\._orig_mod\.": "unet."}
 
     def __init__(
         self,
@@ -83,6 +85,7 @@ class DiffusionPolicy(PreTrainedPolicy):
         self._queues: dict[str, deque[Tensor]] = {}
 
         self.diffusion = DiffusionModel(config)
+        self.register_load_state_dict_pre_hook(_rename_compiled_unet_keys)
 
         self.reset()
 
@@ -176,6 +179,15 @@ class DiffusionPolicy(PreTrainedPolicy):
         return loss, None
 
 
+def _rename_compiled_unet_keys(module: nn.Module, state_dict: dict[str, Tensor], prefix: str, *args) -> None:
+    """`load_state_dict` pre-hook for compiled policies saved before the U-Net was compiled in place."""
+    for key in [key for key in state_dict if "unet._orig_mod." in key]:
+        name = key.replace("unet._orig_mod.", "unet.")
+        # A strict load refuses a checkpoint with both names.
+        if name not in state_dict:
+            state_dict[name] = state_dict.pop(key)
+
+
 def _make_noise_scheduler(name: str, **kwargs: Any) -> "DDPMScheduler | DDIMScheduler":
     """
     Factory for noise scheduler instances of the requested type. All kwargs are passed
@@ -231,7 +243,7 @@ class DiffusionModel(nn.Module):
         if config.compile_model:
             # Compile the U-Net. "reduce-overhead" is preferred for the small-batch repetitive loops
             # common in diffusion inference.
-            self.unet = torch.compile(self.unet, mode=config.compile_mode)
+            self.unet.compile(mode=config.compile_mode)
 
         self.noise_scheduler = _make_noise_scheduler(
             config.noise_scheduler_type,

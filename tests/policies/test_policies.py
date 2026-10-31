@@ -26,7 +26,7 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 
 from huggingface_hub.constants import SAFETENSORS_SINGLE_FILE
 from packaging import version
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 
 from lerobot.configs.default import DatasetConfig
 from lerobot.configs.train import TrainPipelineConfig
@@ -464,8 +464,6 @@ def test_sharded_load_keeps_the_hook_strictness_for_shape_mismatches(
     dummy_dataset_metadata, tmp_path, monkeypatch
 ):
     """A shape-aware hook (FastWAM) sees the mismatched tensor of a shard: skipped with strict=False, an error with strict=True."""
-    from safetensors.torch import load_file, save_file
-
     policy_cls, policy_cfg, policy, save_dir, shards = _sharded_act(
         dummy_dataset_metadata, tmp_path, monkeypatch
     )
@@ -538,6 +536,44 @@ def test_sharded_load_without_a_hook_streams_the_shards(dummy_dataset_metadata, 
     with pytest.raises(RuntimeError, match="missing keys"):
         policy_cls.from_pretrained(save_dir, config=policy_cfg, strict=True)
     policy_cls.from_pretrained(save_dir, config=policy_cfg, strict=False)
+
+
+@pytest.mark.skipif("diffusion" not in AVAILABLE_POLICIES, reason="needs diffusers")
+@pytest.mark.parametrize("compile_model", [False, True])
+def test_diffusion_loads_a_compiled_policy_with_either_setting(
+    dummy_dataset_metadata, tmp_path, compile_model
+):
+    config = make_policy_config("diffusion", compile_model=compile_model, down_dims=(64, 128))
+    policy = make_policy(config, ds_meta=dummy_dataset_metadata)
+    weights = policy.state_dict()
+    # Compiling keeps the names. Compiled policies saved before it did have a prefix on the U-Net's.
+    assert (policy.diffusion.unet._compiled_call_impl is not None) is compile_model
+    assert not any("_orig_mod" in name for name in weights)
+    saved = {name.replace("unet.", "unet._orig_mod."): weight for name, weight in weights.items()}
+    save_file(saved, tmp_path / SAFETENSORS_SINGLE_FILE)
+
+    loaded = type(policy).from_pretrained(tmp_path, config=config, strict=True)
+
+    torch.testing.assert_close(loaded.state_dict(), weights, rtol=0, atol=0)
+
+    both = saved | {name: weight.clone() for name, weight in weights.items()}
+    save_file(both, tmp_path / SAFETENSORS_SINGLE_FILE)
+    with pytest.raises(RuntimeError, match="_orig_mod"):
+        type(policy).from_pretrained(tmp_path, config=config, strict=True)
+
+
+def test_diffusion_applies_an_adapter_saved_with_the_compiled_names(dummy_dataset_metadata, tmp_path):
+    peft = pytest.importorskip("peft")
+    policy = make_policy(make_policy_config("diffusion", down_dims=(64, 128)), ds_meta=dummy_dataset_metadata)
+    lora = peft.LoraConfig(target_modules=["unet.final_conv.1"], init_lora_weights=False)
+    peft.get_peft_model(deepcopy(policy), lora).save_pretrained(tmp_path)
+    file = tmp_path / "adapter_model.safetensors"
+    weights = load_file(file)
+    save_file({name.replace("unet.", "unet._orig_mod."): weight for name, weight in weights.items()}, file)
+
+    loaded = peft.PeftModel.from_pretrained(policy, tmp_path)
+
+    torch.testing.assert_close(peft.get_peft_model_state_dict(loaded), weights, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("multikey", [True, False])
