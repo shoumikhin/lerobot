@@ -36,6 +36,7 @@ from lerobot.utils.hub import split_hub_reference
 from lerobot.utils.import_utils import require_package
 
 from ..common.flow_matching import FlowConvention, make_flow_matching_inputs
+from ..common.qwen_vision import qwen_image_rope_positions
 from ..pretrained import PreTrainedPolicy
 from ..rtc.modeling_rtc import RTCProcessor
 from ..utils import populate_queues
@@ -170,6 +171,7 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
         self.cu_seqlens = None
         self.visual_split_sizes = None
         self.visual_max_seqlen = None
+        self.visual_grid = None
         # Capture-context flag: set by the full-prefix CUDA-graph wrapper so the vision
         # grid metadata (pos_embeds / cu_seqlens / split_sizes / max_seqlen) is hoisted
         # out of the per-call host-sync path and cached once. See ``_prefix_graphed``.
@@ -251,6 +253,7 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
                 self.visual_split_sizes,
                 self.visual_max_seqlen,
             ) = self.qwenvl.model.visual.preprcess_grid_thw(grid_thw=image_grid_thw)
+            self.visual_grid = image_grid_thw.tolist()
         image_embeds, deepstack_image_embeds = self.qwenvl.model.visual(
             pixel_values,
             grid_thw=image_grid_thw,
@@ -923,16 +926,25 @@ class FlowMatchingV2(FlowMatchingV1):
         else:
             att_masks = torch.zeros((bsize, embs.shape[1]), device=device, dtype=torch.bool)
 
-        flat_img_masks = einops.rearrange(img_masks, "b n -> (b n)")
-        rope_grid_thw = flat_grid_thw[flat_img_masks]
-        if rope_grid_thw.numel() == 0:
-            rope_grid_thw = flat_grid_thw[:1]
-        prefix_position_ids = self.qwenvl_with_expert.build_prefix_position_ids(
-            prefix_input_ids,
-            pad_masks.long(),
-            image_grid_thw=rope_grid_thw,
-            video_grid_thw=None,
-        )
+        if torch.compiler.is_exporting():
+            # `precompute_grid_thw` cached the grid in an earlier call.
+            prefix_position_ids = qwen_image_rope_positions(
+                prefix_input_ids,
+                pad_masks.long(),
+                self.qwenvl_with_expert.visual_grid,
+                cfg,
+            )
+        else:
+            flat_img_masks = einops.rearrange(img_masks, "b n -> (b n)")
+            rope_grid_thw = flat_grid_thw[flat_img_masks]
+            if rope_grid_thw.numel() == 0:
+                rope_grid_thw = flat_grid_thw[:1]
+            prefix_position_ids = self.qwenvl_with_expert.build_prefix_position_ids(
+                prefix_input_ids,
+                pad_masks.long(),
+                image_grid_thw=rope_grid_thw,
+                video_grid_thw=None,
+            )
         # Dense (capture-safe) deepstack layout: zero-masked per-camera embeds
         # laid out over the full prefix length instead of bool-filtered rows.
         # _apply_deepstack then does a plain shape-static add; the old filtered
@@ -1131,7 +1143,9 @@ class FlowMatchingV2(FlowMatchingV1):
             )
             noise = torch.randn(actions_shape, device=device, dtype=dtype)
 
-        if self.config.use_cudagraph_prefix or self.config.use_cudagraph_prefix_full:
+        # A CUDA graph captured, or a compiled function cached, during a trace would stay in the live policy.
+        exporting = torch.compiler.is_exporting()
+        if (self.config.use_cudagraph_prefix or self.config.use_cudagraph_prefix_full) and not exporting:
             # CUDA-graphed prefix (see config docs). Falls back to the
             # eager prefix only for the non-CUDA / use_cache
             # guards; capture failures finish eagerly from the already-run
@@ -1168,7 +1182,7 @@ class FlowMatchingV2(FlowMatchingV1):
             time = time + dt
         count = 0
         predict_velocity_fn = self.predict_velocity
-        if self.config.compile_predict_velocity:
+        if self.config.compile_predict_velocity and not exporting:
             compiled = getattr(self, "_compiled_predict_velocity", None)
             if compiled is None:
                 compiled = self._compile_with_mode(self.predict_velocity)
@@ -1176,7 +1190,7 @@ class FlowMatchingV2(FlowMatchingV1):
             predict_velocity_fn = compiled
 
         guided = self._rtc_enabled() and prev_chunk_left_over is not None
-        if self.config.use_cudagraph_denoise and not guided:
+        if self.config.use_cudagraph_denoise and not guided and not exporting:
             # The captured graph has no guidance hook; replay it only unguided.
             graphed = self._denoise_loop_graphed(
                 predict_velocity_fn,
@@ -1236,7 +1250,7 @@ class FlowMatchingV2(FlowMatchingV1):
                     _denoise_cache=denoise_cache,
                 )
 
-            x_t += dt * v_t
+            x_t = x_t + dt * v_t
         logger.debug("Denoised %s steps%s", count, " (RTC guided)" if guided else "")
         return x_t
 
@@ -1522,6 +1536,7 @@ class FlowMatchingV2(FlowMatchingV1):
             core.cu_seqlens,
             core.visual_split_sizes,
             core.visual_max_seqlen,
+            core.visual_grid,
         )
         static_in = images.clone()
         try:
@@ -1560,6 +1575,7 @@ class FlowMatchingV2(FlowMatchingV1):
                 core.cu_seqlens,
                 core.visual_split_sizes,
                 core.visual_max_seqlen,
+                core.visual_grid,
             ) = prev_grid
             self._vision_graph_disabled = True
             return None
@@ -1581,6 +1597,7 @@ class FlowMatchingV2(FlowMatchingV1):
                 core.cu_seqlens,
                 core.visual_split_sizes,
                 core.visual_max_seqlen,
+                core.visual_grid,
             ) = prev_grid
             self._vision_graph_disabled = True
             return None
@@ -2261,6 +2278,8 @@ class LingbotVLAV2Policy(PreTrainedPolicy):
         normalized leftover prefix of the previous chunk (already truncated to the
         execution horizon); ``inference_delay`` is the chunk's reaction lag in action
         steps. Passing ``None`` (default) reproduces the plain unguided sampling.
+
+        To trace it with ``torch.export``, set ``precompute_grid_thw`` and run it once, which caches the image grid.
         """
         self.eval()
         images, img_masks, lang_tokens, lang_masks, state, image_grid_thw = self._extract_model_inputs(batch)
