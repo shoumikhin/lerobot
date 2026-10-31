@@ -127,7 +127,6 @@ class PreTrainedRewardModel(nn.Module, HubMixin):
         if os.path.isdir(model_id):
             print("Loading weights from local directory")
             model_file = os.path.join(model_id, SAFETENSORS_SINGLE_FILE)
-            reward = cls._load_as_safetensor(instance, model_file, config.device or "cpu", strict)
         else:
             try:
                 model_file = hf_hub_download(
@@ -139,12 +138,13 @@ class PreTrainedRewardModel(nn.Module, HubMixin):
                     token=token,
                     local_files_only=local_files_only,
                 )
-                reward = cls._load_as_safetensor(instance, model_file, config.device or "cpu", strict)
             except HfHubHTTPError as e:
                 raise FileNotFoundError(
                     f"{SAFETENSORS_SINGLE_FILE} not found on the HuggingFace Hub in {model_id}"
                 ) from e
 
+        # Read on the CPU: on a GPU, the whole file would sit beside the parameters it is copied into.
+        reward = cls._load_as_safetensor(instance, model_file, "cpu", strict)
         reward.to(config.device)
         reward.eval()
         return reward
