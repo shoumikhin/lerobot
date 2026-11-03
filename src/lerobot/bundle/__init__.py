@@ -20,6 +20,7 @@ programs can load these modules without it.
 
 from .action_tokens import CLEAN_UP, ActionDecoder
 from .engine import BundleEngine, action_difference
+from .executorch import configure
 from .manifest import (
     ACTION_TOKENIZER,
     ACTIONS_MASK,
@@ -74,6 +75,7 @@ __all__ = [
     "TaskTokens",
     "action_difference",
     "clean",
+    "configure",
     "cuda_gpus",
     "is_bundle",
     "runtime_versions",
