@@ -1813,7 +1813,15 @@ class G05Policy(PreTrainedPolicy):
     ) -> G05Policy:
         """Load the weights from a safetensors file."""
         device = resolve_safetensors_device(map_location)
-        state_dict = checkpoint.load_state_dict(device=device, backend="pread")
+        if model.config.dtype == torch.bfloat16 and torch.device(device).type == "cuda":
+            # `G05Policy.to` casts too, but only once the whole float32 checkpoint is on the GPU. Cast on the CPU: an
+            # 8 GB board has no room for the largest float32 weight beside the others.
+            state_dict = {
+                name: (tensor.to(torch.bfloat16) if tensor.is_floating_point() else tensor).to(device)
+                for name, tensor in checkpoint.tensors()
+            }
+        else:
+            state_dict = checkpoint.load_state_dict(device=device, backend="pread")
         missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=False, assign=True)
         model.backend.materialize_runtime_buffers(device)
         remaining_meta = [name for name, parameter in model.named_parameters() if parameter.is_meta]
