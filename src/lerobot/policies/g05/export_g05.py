@@ -22,6 +22,7 @@ grid on the host, which `torch.export` cannot trace, so the prefix runs it on th
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -29,6 +30,7 @@ import torch
 from torch import Tensor, nn
 
 from lerobot.bundle.manifest import NOISE, ProgramRun
+from lerobot.export.backends.executorch_tensorrt import ExecuTorchTensorRTConfig
 from lerobot.export.recipe import (
     BFLOAT16_STEPS_TOLERANCE,
     ChainRecipe,
@@ -340,12 +342,16 @@ class G05ExportRecipe(ChainRecipe):
         self._case = TestCase(self._frame, self._noise.numpy(), played, action_scale)
         self._check_against_policy(self._case)
 
+        # A part whose TensorRT build does not fit the free host memory is built as several engines, one after
+        # another, so the parts export on an 8 GB Jetson. With memory to spare, nothing is split.
+        tensorrt = isinstance(self.cfg.backend, ExecuTorchTensorRTConfig)
+        options = {"enable_resource_partitioning": True} if tensorrt else {}
         cache_names = [f"past_{kind}_{i}" for i in prefix.full_layers for kind in ("key", "value")]
-        yield self._part("prefix", prefix, frame, frame_names, cache_names)
+        yield replace(self._part("prefix", prefix, frame, frame_names, cache_names), compile_options=options)
 
         step_inputs = (*cache, self._noise.to(self._device), self._timesteps[0].to(self._device))
         step_names = [*cache_names, "x", "timestep"]
-        yield Part("step", step, step_inputs, step_names, ["x"])
+        yield Part("step", step, step_inputs, step_names, ["x"], compile_options=options)
         step_constants = [{"timestep": t.numpy().astype(np.float32)} for t in self._timesteps]
         step_runs, self._constants = repeated_runs(
             "step", step_names, ["x"], step_constants, start={"x": NOISE}
