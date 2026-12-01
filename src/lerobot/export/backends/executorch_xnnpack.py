@@ -39,6 +39,11 @@ class ExecuTorchXNNPACKConfig(ExecuTorchConfig):
         from executorch.backends.xnnpack.partition.xnnpack_partitioner import XnnpackPartitioner
 
         from ._attention import decompose_attention
+        from ._single_frame_conv import lower_single_frame_convs
+
+        def transform(program: ExportedProgram) -> ExportedProgram:
+            lower_single_frame_convs(program)
+            return decompose_attention(program)
 
         # Without the flag XNNPACK leaves every bfloat16 op, linear layers too, to ExecuTorch's portable kernels.
-        lower(program, [XnnpackPartitioner(enable_bf16=True)], path, transform=decompose_attention)
+        lower(program, [XnnpackPartitioner(enable_bf16=True)], path, transform=transform)
