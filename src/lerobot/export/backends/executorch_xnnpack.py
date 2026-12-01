@@ -16,9 +16,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..configs import ExportBackendConfig
 from .executorch import ExecuTorchConfig, lower
@@ -34,9 +35,17 @@ class ExecuTorchXNNPACKConfig(ExecuTorchConfig):
 
     device = "cpu"
 
-    def compile(self, program: ExportedProgram, path: Path) -> None:
+    def compile(
+        self, program: ExportedProgram, path: Path, compile_options: Mapping[str, Any] | None = None
+    ) -> None:
         """Lower `program` to XNNPACK and save it as an ExecuTorch program."""
         from executorch.backends.xnnpack.partition.xnnpack_partitioner import XnnpackPartitioner
 
         # Without the flag XNNPACK leaves every bfloat16 op, linear layers too, to ExecuTorch's portable kernels.
-        lower(program, XnnpackPartitioner(enable_bf16=True), path)
+        partitioner = XnnpackPartitioner(enable_bf16=True)
+        transform = None
+        if compile_options and compile_options.get("decompose_unmasked_attention"):
+            from ._unmasked_attention import decompose_unmasked_attention
+
+            transform = decompose_unmasked_attention
+        lower(program, partitioner, path, transform=transform)

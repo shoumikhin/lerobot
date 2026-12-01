@@ -130,8 +130,8 @@ class Part:
             case.
         compile_options (`dict[str, Any]`, *optional*):
             Settings of the backend's compiler for this program, on top of the backend's own, such as
-            Torch-TensorRT's `grouped_mm_kernel`. Values JSON can hold. Only `executorch_tensorrt` reads them, and
-            the other backends' `compile` takes none, so a recipe sets them only for that backend.
+            Torch-TensorRT's `grouped_mm_kernel`. The recipe supplies JSON-serializable values only to backends
+            that accept these settings.
     """
 
     name: str

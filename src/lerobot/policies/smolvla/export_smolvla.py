@@ -39,6 +39,7 @@ import torch
 from torch import Tensor
 
 from lerobot.bundle.manifest import NOISE, ProgramRun
+from lerobot.export.backends.executorch_xnnpack import ExecuTorchXNNPACKConfig
 from lerobot.export.recipe import (
     ActionChunkRecipe,
     Part,
@@ -211,7 +212,14 @@ class SmolVLAExportRecipe(ActionChunkRecipe):
             *step_runs,
             ProgramRun("actions", "actions", ["x"], [ACTION]),
         ]
-        yield Part("embed", embed, tuple(frame_inputs), frame_names, list(EMBED_OUTPUTS))
+        options = (
+            {"decompose_unmasked_attention": True}
+            if isinstance(self.cfg.backend, ExecuTorchXNNPACKConfig)
+            else {}
+        )
+        yield Part(
+            "embed", embed, tuple(frame_inputs), frame_names, list(EMBED_OUTPUTS), compile_options=options
+        )
         yield Part("language_model", language_model, prefix, list(EMBED_OUTPUTS), list(CACHE[1:]))
         timestep = torch.tensor(self._timesteps[:1], device=self._device)
         step_inputs = (prefix[1], *keys_values, noise_input, timestep)
