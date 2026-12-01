@@ -1448,7 +1448,8 @@ def test_a_backend_keeps_the_weights_of_a_quantized_program_in_8_bits(tmp_path):
     prepared(x)
     path = tmp_path / "model.pte"
     program = torch.export.export(convert_pt2e(prepared), (x,))
-    lower(program, [XnnpackPartitioner()], path)
+    # A transform, since the constants are folded again after one.
+    lower(program, [XnnpackPartitioner()], path, transform=lambda program: program)
     assert path.stat().st_size < model.weight.nbytes
 
 

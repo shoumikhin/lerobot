@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import importlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
@@ -74,14 +75,17 @@ def lower(
     path: Path,
     compile_config: EdgeCompileConfig | None = None,
     backend_config: ExecutorchBackendConfig | None = None,
+    *,
+    transform: Callable[[ExportedProgram], ExportedProgram] | None = None,
 ) -> ExecutorchProgramManager:
     """Lower `program` with `partitioners`, in turn, what it computes from constants alone folded first, into `path`.
 
     An op that just builds a constant, such as position ids, may be one the backend lacks, so it stays on the
     CPU and splits the program in two, or one whose result size the GPU reads back to the host on every run.
     A backend may also take a linear layer only when its weights are constants, while attention layers slice
-    theirs at run time.
+    theirs at run time. An optional transform can use the folded constants before partitioning.
     """
+    import torch
     from executorch.exir import to_edge_transform_and_lower
     from executorch.exir.operator.util import _QUANT_PRIMITIVES
     from executorch.exir.passes.constant_prop_pass import constant_prop_pass
@@ -92,6 +96,13 @@ def lower(
     # The trace step saved the functional form, which folding needs for a value written in place from
     # constants, as `ids[mask] = ...`.
     program = constant_prop_pass(program, custom_skip_targets=kept)
+    if transform is not None:
+        # Folded again, so what the transform computes from constants becomes one, and a constant it no longer
+        # reads is not written into the program. A `where` turns a bool mask into float32, which takes 4 times
+        # the space, so it stays in the program.
+        program = constant_prop_pass(
+            transform(program), custom_skip_targets={*kept, torch.ops.aten.where.Scalar}
+        )
     compiled = to_edge_transform_and_lower(
         program,
         partitioner=partitioners,
