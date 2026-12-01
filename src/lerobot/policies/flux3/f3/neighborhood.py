@@ -52,7 +52,8 @@ def _neighbors(x: Tensor, windows: list[Tensor]) -> Tensor:
         shape[axis], shape[n + 1 + axis] = windows[axis].shape
         row = row + windows[axis].view(shape) * stride
         stride *= spatial[axis]
-    return x.reshape(batch, -1, dim)[:, row].flatten(n + 2, 2 * n + 1)
+    gathered = x.reshape(batch, -1, dim).index_select(1, row.reshape(-1))
+    return gathered.reshape(batch, *row.shape, dim).flatten(n + 2, 2 * n + 1)
 
 
 def neighborhood_attention(
