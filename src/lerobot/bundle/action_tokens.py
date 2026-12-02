@@ -75,6 +75,10 @@ class ActionDecoder:
         """The decoder of the bundle in `folder`."""
         return cls(json.loads((folder / ACTION_TOKENIZER).read_text(encoding="utf-8")), spec)
 
+    def ended(self, token_ids: np.ndarray) -> bool:
+        """Whether the generated tokens hold the end marker."""
+        return self._spec.end in np.asarray(token_ids)
+
     def __call__(self, token_ids: np.ndarray) -> np.ndarray:
         """The normalized actions of the generated `token_ids`, float32 `[horizon, action_dim]`."""
         spec = self._spec

@@ -129,6 +129,9 @@ class ActionTokens:
     bundle holds the FAST tokenizer as `action_tokenizer.json`, a byte-level BPE in the format of the `tokenizers`
     library.
 
+    A run that reads `generated_tokens` and writes them adds one token. Once they hold the end marker, the bundle skips
+    these runs, and the values they write keep the values they read, so only such runs and the decoding may read them.
+
     Args:
         id_offset (`int`):
             The FAST token of a generated id is `id_offset - id`.

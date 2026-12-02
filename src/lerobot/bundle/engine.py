@@ -205,10 +205,18 @@ class BundleEngine:
             values[NOISE] = noise
         # The program that wrote the generated tokens, which turns them into a host array.
         token_writer: Program | None = None
+        tokens_ended = False
         for (run, program), placed in zip(runs, self._placed[chunk], strict=True):
             if NOISE in values and NOISE in run.outputs:
                 # The test case's recorded noise stands in for the draw.
                 continue
+            if GENERATED_TOKENS in run.inputs and GENERATED_TOKENS in run.outputs:
+                # It adds a token, which nothing reads after the end marker.
+                if not tokens_ended:
+                    tokens = cast(Program, token_writer).to_numpy(values[GENERATED_TOKENS])
+                    tokens_ended = cast(ActionDecoder, self._action_decoder).ended(tokens)
+                if tokens_ended:
+                    continue
             if (
                 self._action_decoder is not None
                 and DECODED_ACTIONS in run.inputs
