@@ -87,6 +87,13 @@ def test_the_decoding_of_answers_matches_the_policy(checkpoint, monkeypatch):
         np.testing.assert_allclose(decoder(answer.numpy()), expected, rtol=0, atol=1e-6)
 
 
+def test_each_step_tells_the_bundle_how_many_tokens_come_before_it(checkpoint, monkeypatch):
+    recipe = make_recipe(*checkpoint, monkeypatch)
+    next(recipe.parts())
+    steps = [run for run in recipe.plan().runs if run.program == "step"]
+    assert steps and [run.tokens_before for run in steps] == list(range(1, len(steps) + 1))
+
+
 @pytest.mark.parametrize(
     "change, error",
     [
