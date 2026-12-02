@@ -91,6 +91,13 @@ class ActionDecoder:
         """The decoder of the bundle in `folder`."""
         return cls(json.loads((folder / ACTION_TOKENIZER).read_text(encoding="utf-8")), spec)
 
+    def prefix_has_ended(self, token_ids: np.ndarray, length: int) -> bool:
+        """Whether the written prefix of an action-token buffer contains the end marker."""
+        tokens = np.asarray(token_ids).reshape(-1)
+        if length > tokens.size:
+            raise RuntimeError(f"The decode step expects {length} tokens in a buffer of {tokens.size}.")
+        return self._spec.end in tokens[:length]
+
     def __call__(self, token_ids: np.ndarray) -> np.ndarray:
         """The normalized actions of the generated `token_ids`, float32 `[horizon, action_dim]`."""
         spec = self._spec

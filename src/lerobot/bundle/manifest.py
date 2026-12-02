@@ -94,12 +94,16 @@ class ProgramRun:
         outputs (`list[str]`):
             The names of the values it writes, in the order of the program's outputs. The last run writes
             `action`.
+        token_prefix_length (`int`, *optional*):
+            A decode step appends to this many generated tokens. Once their prefix contains the action
+            end marker, skip this and subsequent decode steps, retaining their input buffers as outputs.
     """
 
     name: str
     program: str
     inputs: list[str]
     outputs: list[str]
+    token_prefix_length: int | None = None
 
 
 @dataclass
@@ -138,9 +142,9 @@ class ActionTokens:
     the discrete cosine transform (DCT) of each action component over the chunk, writes each coefficient as one
     character, and compresses the characters with byte-pair encoding. The bundle keeps the ids before the first end
     marker, drops every `Action: `, turns each id into its FAST token, joins the tokens' characters back into the
-    coefficients and inverts the DCT, without PyTorch (see `lerobot.bundle.action_tokens`). It decodes once every run
-    that writes `generated_tokens` has run, before the first run that reads `decoded_actions`. The bundle holds the
-    FAST tokenizer as `action_tokenizer.json`, a byte-level BPE in the format of the `tokenizers` library.
+    coefficients and inverts the DCT, without PyTorch (see `lerobot.bundle.action_tokens`). It decodes the tokens
+    before the first run that reads `decoded_actions`. The bundle holds the FAST tokenizer as `action_tokenizer.json`,
+    a byte-level BPE in the format of the `tokenizers` library.
 
     Args:
         clean_up_spaces (`bool`):

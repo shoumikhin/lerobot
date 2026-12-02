@@ -277,10 +277,19 @@ class BundleEngine:
         runs = self._chunk_runs[chunk]
         # The program that wrote the generated tokens, which turns them into a host array.
         token_writer: Program | None = None
+        tokens_ended = False
         for (run, program), placed in zip(runs, self._placed[chunk], strict=True):
             if NOISE in values and NOISE in run.outputs:
                 # The test case's recorded noise stands in for the draw.
                 continue
+            if run.token_prefix_length is not None:
+                if tokens_ended:
+                    continue
+                assert token_writer is not None and self._action_decoder is not None
+                tokens = token_writer.to_numpy(values[GENERATED_TOKENS])
+                tokens_ended = self._action_decoder.prefix_has_ended(tokens, run.token_prefix_length)
+                if tokens_ended:
+                    continue
             if (
                 self._action_decoder is not None
                 and DECODED_ACTIONS in run.inputs
@@ -300,6 +309,7 @@ class BundleEngine:
             values.update(zip(run.outputs, program(*inputs), strict=True))
             if GENERATED_TOKENS in run.outputs:
                 token_writer = program
+                tokens_ended = False
         # Left where the runs wrote them, so the next chunk reads them without a copy.
         self._carry = {name: values[name] for name in self._carry_shapes if name in values}
         self._chunks += 1
@@ -620,6 +630,18 @@ def _check_dataflow(manifest: BundleManifest, frame: list[str], constants: list[
                 raise ValueError(
                     f"The bundle's run {run.name!r} writes {retasked}, which the bundle makes from the task "
                     "itself. Export the policy again."
+                )
+            if run.token_prefix_length is not None and not (
+                type(run.token_prefix_length) is int
+                and run.token_prefix_length > 0
+                and decodes
+                and tokens_written
+                and GENERATED_TOKENS in run.outputs
+                and set(run.outputs) <= set(run.inputs)
+            ):
+                raise ValueError(
+                    f"The bundle's decode step {run.name!r} must extend a positive-length token prefix "
+                    "and update only the token and state buffers it reads."
                 )
             if decodes and DECODED_ACTIONS in run.inputs:
                 if not tokens_written:

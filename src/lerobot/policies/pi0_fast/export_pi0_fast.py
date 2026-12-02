@@ -21,14 +21,13 @@ run. One action chunk runs as:
 ::
 
     prefill       the frame -> the first token, and the prompt's padding mask and KV cache
-    step x255     the tokens so far and the KV cache -> the next token, and the cache with its keys and values
+    step          up to 255 times, the tokens and KV cache -> the next token and its updated cache
     (decoding)    the tokens -> the normalized actions, in NumPy (`action_tokens` in the manifest)
     actions       the normalized actions -> the actions in robot units
 
 A program's tensors keep one size, so the cache has room for every token from the start, and each step attends to
-the prompt, the tokens generated before it and itself. The policy stops generating once every answer has ended; a program cannot stop,
-so the bundle always runs the `max_decoding_steps` steps, and the decoding cuts the answer at its end as the policy
-does. The prompt writes the state's bin numbers as text, which the program writes in with tensor operations (see
+the prompt, the tokens generated before it and itself. Before each decode step, the bundle checks the written
+prefix for the end marker. Once it appears, the bundle decodes those tokens into actions. The prompt writes the state's bin numbers as text, which the program writes in with tensor operations (see
 [`StatePromptTokens`]), so the bundle runs only the task given at export.
 """
 
@@ -294,7 +293,11 @@ class PI0FastExportRecipe(ActionChunkRecipe):
             ProgramRun("prefill", "prefill", list(self._features), PREFILL_OUTPUTS),
             *(
                 ProgramRun(
-                    f"step_{t}", "step", [GENERATED_TOKENS, f"step_{t}", *STEP_INPUTS[2:]], STEP_OUTPUTS
+                    f"step_{t}",
+                    "step",
+                    [GENERATED_TOKENS, f"step_{t}", *STEP_INPUTS[2:]],
+                    STEP_OUTPUTS,
+                    token_prefix_length=t,
                 )
                 for t in steps
             ),
@@ -386,6 +389,8 @@ class PI0FastExportRecipe(ActionChunkRecipe):
         with torch.no_grad():
             tokens, pad_mask, prefix_cache, generated = prefill(*self._inputs(frame, None))
             for t in range(1, self._max_decoding_steps):
+                if tokens[t - 1].item() == self._action_tokens.spec.end:
+                    break
                 index = torch.tensor([t], device=self._device)
                 tokens, generated = step(tokens, index, pad_mask, prefix_cache, generated)
             decoded = decoder(tokens.cpu().numpy())
