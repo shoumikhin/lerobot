@@ -311,6 +311,36 @@ def test_sample_returns_what_its_decoder_tower_moves(tmp_path, monkeypatch):
     assert not torch.equal(broken[0], outputs[0])
 
 
+def test_the_decoder_runs_the_passes_of_a_step_as_one_batch(tmp_path, monkeypatch):
+    """With a guided video, each step but the last runs the decoder tower once, on both passes, the guided one
+    first, as the guidance reads them."""
+    recipe = make_recipe(tmp_path / "checkpoint", monkeypatch)
+    sample = next(part for part in recipe.parts() if part.name == "sample")
+    decoder, encoder, batches, encoded = sample.module.decoder, sample.module.encoder, [], []
+    forward, pair = decoder.forward_chunk_causal, encoder.forward_chunk_causal_pair
+    monkeypatch.setattr(
+        encoder,
+        "forward_chunk_causal_pair",
+        lambda *args, **kwargs: encoded.append(pair(*args, **kwargs)) or encoded[-1],
+    )
+    monkeypatch.setattr(
+        decoder,
+        "forward_chunk_causal",
+        lambda noised, cond, *args, **kwargs: batches.append(cond) or forward(noised, cond, *args, **kwargs),
+    )
+    with torch.no_grad():
+        sample.module(*sample.example_inputs)
+    assert [len(cond) for cond in batches] == [2] * (recipe.policy.sampler_settings.num_steps - 1)
+    for cond, passes in zip(batches, encoded, strict=False):
+        for window, (pass_cond, _) in zip(cond, passes, strict=True):
+            # The decoder's window is the played chunk of its pass's conditioning.
+            frames = len(window)
+            assert any(
+                torch.equal(window, pass_cond[0, start : start + frames])
+                for start in range(0, pass_cond.shape[1], frames)
+            )
+
+
 def test_the_rehearsal_draws_other_noise_than_the_test_case(tmp_path, monkeypatch):
     recipe = make_recipe(tmp_path / "checkpoint", monkeypatch)
     drawn = []

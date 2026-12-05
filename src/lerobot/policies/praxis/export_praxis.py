@@ -363,7 +363,8 @@ class _Sample(nn.Module):
     combines. The texts are fixed with the task, so the program holds them.
 
     The passes of a step run the encoder tower together (`EncoderTower.forward_chunk_causal_pair`), so each of its
-    mixture-of-experts blocks reads its routed experts' weights once for both captions.
+    mixture-of-experts blocks reads its routed experts' weights once for both captions, and the decoder tower as one
+    batch.
 
     The latents the last step reads move no action after it, but they are the only output the decoder tower
     reaches directly, so the check of the program on its own (`ProgramCheck`) sees that tower through them.
@@ -437,13 +438,14 @@ class _Sample(nn.Module):
                 break
             assert played is not None
             chunk = _pick(noised, played, dim=2)
-            video_velocities = [
-                self.decoder.forward_chunk_causal(
-                    chunk, _pick(cond, played, dim=1), time.to(dtype).expand(1, 1), rope=rope
-                ).float()
-                for cond in conds[: self.video_passes]
-            ]
-            moved = step_sizes[i] * _guided(video_velocities, self.video_scale)
+            passes = torch.cat([_pick(cond, played, dim=1) for cond in conds[: self.video_passes]])
+            video_velocities = self.decoder.forward_chunk_causal(
+                chunk.expand(len(passes), -1, -1, -1, -1),
+                passes,
+                time.to(dtype).expand(len(passes), 1),
+                rope=rope,
+            ).float()
+            moved = step_sizes[i] * _guided(list(video_velocities.split(1)), self.video_scale)
             video = video + torch.cat([weight * moved for weight in played.unbind()], dim=2)
             actions = actions + step_sizes[i] * _guided(action_velocities, self.action_scale)
         return video, actions, *action_velocities

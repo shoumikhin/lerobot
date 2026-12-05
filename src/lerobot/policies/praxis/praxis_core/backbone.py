@@ -833,8 +833,10 @@ class DecoderTower(nn.Module):
         with the rotary positions of the noised frames from ``rope_shift``
         (0 at inference). ``rope``, from ``rope_table``, replaces the table of
         those positions. ``cond`` is the encoder output
-        ``(1, K * F, h, w, dim)``. ``timesteps`` is ``(1, K)``. Noised chunk k
-        attends the registers and itself.
+        ``(B, K * F, h, w, dim)``. ``timesteps`` is ``(B, K)``. Noised chunk k
+        attends the registers and itself. Each of the B windows of a batch,
+        such as the guided and the unguided pass, gets its velocity alone,
+        but for NVFP4 experts, whose activation scales span every window.
         """
         ph, pw = self.patch_size
         kk = int(timesteps.shape[1])
@@ -848,7 +850,7 @@ class DecoderTower(nn.Module):
         shift, scale = self.t_proj[VIDEO](self.t_embedding(timesteps)).chunk(2, dim=-1)
         rows = [chunk * tpf] * kk
         flat = modulate(tok.flatten(1, -2), _chunk_rows(shift, rows), _chunk_rows(1 + scale, rows))
-        x = torch.cat([self.registers, flat], dim=1)
+        x = torch.cat([self.registers.expand(flat.size(0), -1, -1), flat], dim=1)
 
         # Each conditioning row modulates the ph * pw tokens of its patch, and the registers get zero rows.
         b, cf, h, w, c = cond.shape

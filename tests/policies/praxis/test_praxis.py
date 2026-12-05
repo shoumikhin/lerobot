@@ -1136,6 +1136,24 @@ def test_the_encoder_runs_both_captions_through_one_pass_of_the_routed_experts(
         assert all(torch.equal(a, b) for a, b in zip(taps.taps, taps_paired.taps, strict=True))
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_decoder_gives_each_window_of_a_batch_its_velocity_alone(device: str) -> None:
+    """The guided and the unguided pass of a step can run the decoder tower as one batch."""
+    decoder = make_tiny_policy().model.backbone.decoder.to(device)
+    generator = torch.Generator().manual_seed(0)
+    dim = decoder.registers.size(-1)
+    noised = _randn(generator, 1, 192, 6, 2, 3).to(device)
+    conds = [_randn(generator, 1, 6, 2, 3, dim).to(device) for _ in range(2)]
+    timesteps = _randn(generator, 1, 2).to(device)
+    with torch.no_grad():
+        alone = [decoder.forward_chunk_causal(noised, cond, timesteps) for cond in conds]
+        batch = decoder.forward_chunk_causal(
+            noised.expand(2, -1, -1, -1, -1), torch.cat(conds), timesteps.expand(2, -1)
+        )
+    for velocity, batched in zip(alone, batch.split(1), strict=True):
+        torch.testing.assert_close(batched, velocity)
+
+
 def test_the_encoder_context_cache_runs_only_the_noised_tokens_after_the_first_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
