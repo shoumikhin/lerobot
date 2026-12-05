@@ -151,6 +151,7 @@ def _trace(cfg: ExportConfig, request: dict[str, Any]) -> dict[str, Any]:
         compile_options: dict[str, dict[str, Any]] = {}
         operator_modules: dict[str, list[str]] = {}
         weights: dict[str, Tensor] = {}
+        weight_names: dict[tuple[int, torch.dtype, int], tuple[Tensor, str]] = {}
         weight_inputs: dict[str, list[str]] = {}
         weight_dtypes: dict[str, list[list[str]]] = {}
         if cfg.weights_as_inputs and cfg.quantize is not None and cfg.quantize not in recipe.quantizations:
@@ -162,7 +163,7 @@ def _trace(cfg: ExportConfig, request: dict[str, Any]) -> dict[str, Any]:
         for part in recipe.parts():
             logger.info("Tracing %s", part.name)
             if cfg.weights_as_inputs:
-                part, part_weights = _weights_as_inputs(part, cfg.backend.device)
+                part, part_weights = _weights_as_inputs(part, cfg.backend.device, weight_names)
                 weights.update(part_weights)
                 weight_inputs[part.name] = list(part_weights)
                 first = len(part.example_inputs) - len(part_weights)
@@ -280,16 +281,23 @@ class _WeightsAsInputs(nn.Module):
         return torch.func.functional_call(self.wrapped[0], weights, inputs[:count])
 
 
-def _weights_as_inputs(part: Part, device: str) -> tuple[Part, dict[str, Tensor]]:
+def _weights_as_inputs(
+    part: Part, device: str, names: dict[tuple[int, torch.dtype, int], tuple[Tensor, str]] | None = None
+) -> tuple[Part, dict[str, Tensor]]:
     """`part` taking its weights as inputs, and their values as the bundle stores them, named as those inputs.
 
     The weights are the parameters and the persistent buffers, such as the float8 banks and scales a recipe quantizes
     its parameters into. Refuses weights of a dtype NumPy lacks, such as bfloat16, for a backend that runs off CUDA: a
     bundle stores them as their bits, which only a CUDA runtime uploads in their dtype.
+
+    `names` holds the name of each weight an earlier part took, by the weight's id, dtype and memory: a weight of a
+    module several parts hold keeps the first part's name, so the bundle stores and uploads it once, unless a recipe
+    converted it in between.
     """
+    names = {} if names is None else names
     persistent = part.module.state_dict(keep_vars=True).keys()
     parameters = {
-        name: weight.detach()
+        name: weight
         for name, weight in (*part.module.named_parameters(), *part.module.named_buffers())
         if name in persistent
     }
@@ -300,17 +308,21 @@ def _weights_as_inputs(part: Part, device: str) -> tuple[Part, dict[str, Tensor]
             f"The part {part.name} has weights of a dtype NumPy lacks, such as bfloat16, which only a bundle on CUDA "
             "can take as inputs. Export it without --weights_as_inputs."
         )
-    names = [f"{part.name}.{name}" for name in parameters]
-    values = tuple(parameters.values())
+    # Kept with its name, so that no other tensor takes the weight's id while the export runs.
+    input_names = [
+        names.setdefault((id(weight), weight.dtype, weight.data_ptr()), (weight, f"{part.name}.{name}"))[1]
+        for name, weight in parameters.items()
+    ]
+    values = tuple(weight.detach() for weight in parameters.values())
     # The check keeps the part's other inputs: its step reads the weights from the bundle's constants, so they are
     # not on the disk twice.
     part = replace(
         part,
         module=_WeightsAsInputs(part.module, list(parameters)),
         example_inputs=(*part.example_inputs, *values),
-        inputs=[*part.inputs, *names],
+        inputs=[*part.inputs, *input_names],
     )
-    return part, {name: _stored(value) for name, value in zip(names, values, strict=True)}
+    return part, {name: _stored(value) for name, value in zip(input_names, values, strict=True)}
 
 
 # The dtypes NumPy, which reads the bundle, lacks, and the unsigned integers of their width that a bundle keeps their

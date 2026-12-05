@@ -255,6 +255,37 @@ def test_a_part_taking_its_weights_as_inputs_is_checked_with_them():
     assert torch.equal(part.module(*part.example_inputs), linear(x))
 
 
+def test_parts_holding_the_same_module_take_its_weights_under_one_name():
+    """The bundle then stores and uploads the weights of a module two programs run once."""
+    linear, names = torch.nn.Linear(3, 2), {}
+    x = torch.randn(4, 3)
+    first, first_weights = worker._weights_as_inputs(Part("first", linear, (x,), ["x"], ["y"]), "cpu", names)
+    second, second_weights = worker._weights_as_inputs(
+        Part("second", torch.nn.Sequential(linear, torch.nn.ReLU()), (x,), ["x"], ["z"]), "cpu", names
+    )
+    assert second.inputs == first.inputs == ["x", "first.weight", "first.bias"]
+    assert list(second_weights) == list(first_weights)
+    assert torch.equal(second.module(*second.example_inputs), linear(x).relu())
+
+
+def test_a_weight_two_parts_tie_keeps_one_name_until_it_is_converted():
+    """A weight converted in between gets its own name, else its new values would replace the ones the first
+    program reads in the old dtype."""
+    linear, tied, names = torch.nn.Linear(3, 2), torch.nn.Linear(3, 2), {}
+    tied.weight = linear.weight
+    x = torch.randn(4, 3)
+    _, first_weights = worker._weights_as_inputs(Part("first", linear, (x,), ["x"], ["y"]), "cpu", names)
+    second, _ = worker._weights_as_inputs(Part("second", tied, (x,), ["x"], ["y"]), "cpu", names)
+    assert second.inputs == ["x", "first.weight", "second.bias"]
+    linear.double()
+    third, third_weights = worker._weights_as_inputs(
+        Part("third", linear, (x.double(),), ["x"], ["y"]), "cpu", names
+    )
+    assert third.inputs == ["x", "third.weight", "third.bias"]
+    assert first_weights["first.weight"].dtype == torch.float32
+    assert third_weights["third.weight"].dtype == torch.float64
+
+
 def test_the_check_step_reads_a_parts_weights_from_the_bundles_constants(tmp_path, monkeypatch):
     from lerobot.export.recipe import write_safetensors
 
