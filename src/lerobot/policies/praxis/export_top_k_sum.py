@@ -45,6 +45,17 @@ def _triton_op():
     return getattr(getattr(torch_tensorrt, "kernels", None), "triton_op", None)
 
 
+def _compiled_kernel_plugin() -> bool:
+    """Whether TensorRT has Torch-TensorRT's CompiledKernel plugin, which launches a Triton kernel that needs more than
+    the 48 KiB of shared memory TensorRT's AOT plugin launch gives it. Torch-TensorRT's runtime library registers it
+    (the Torch-TensorRT pull request that adds the CompiledKernel plugin (pytorch/TensorRT#<NEW_PR>))."""
+    try:
+        import tensorrt
+    except ImportError:
+        return False
+    return tensorrt.get_plugin_registry().get_creator("CompiledKernel", "1", "torch_tensorrt") is not None
+
+
 def _register() -> praxis_layers.TopKSum | None:
     triton_op = _triton_op()
     # The operator's PyTorch side runs only on CUDA.

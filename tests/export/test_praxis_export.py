@@ -1161,32 +1161,47 @@ def test_the_float8_grouped_gemm_plugin_is_not_registered_without_float8_tensor_
     assert tried == []
 
 
-def test_the_float8_grouped_gemm_plugin_takes_the_deepest_pipeline_that_fits(monkeypatch):
-    """With tcgen05 (sm_100, sm_110) 3 stages need more shared memory than TensorRT gives a plugin kernel, and the
-    kernel takes the tiles measured fastest there."""
+def test_the_float8_grouped_gemm_plugin_takes_the_fastest_config_torch_tensorrt_launches(monkeypatch):
+    """Each GPU family has its configs fastest first. sm_90 tries the 144 KiB wgmma config only where TensorRT has
+    Torch-TensorRT's CompiledKernel plugin, since TensorRT's AOT plugin launch gives a kernel 48 KiB. A config refused
+    at registration gives way to the next one, down to 2 stages."""
     pytest.importorskip("triton")
     from lerobot.policies.praxis import export_float8_grouped_mm
 
-    stages, tiles = [], []
+    tried = []
+    plugin, refuse_above_48_kib, refuse_three_stages = True, False, False
 
-    def triton_op(name, kernel, signature, constexprs, *, num_stages, **kwargs):
-        stages.append(num_stages)
-        tiles.append((constexprs["BLOCK_M"], constexprs["BLOCK_N"], constexprs["BLOCK_K"]))
-        if num_stages > 2:
+    def triton_op(name, kernel, signature, constexprs, *, num_warps, num_stages, **kwargs):
+        tried.append(
+            (constexprs["BLOCK_M"], constexprs["BLOCK_N"], constexprs["BLOCK_K"], num_warps, num_stages)
+        )
+        if refuse_above_48_kib and constexprs["BLOCK_K"] > 64:
+            raise ValueError("triton_op needs 147456 bytes of dynamic shared memory")
+        if refuse_three_stages and num_stages == 3:
             raise ValueError("triton_op needs 49168 bytes of dynamic shared memory")
 
     def unsupported(*args, **kwargs):
         raise RuntimeError("Triton kernel requires unsupported launch feature(s): tmem_size=128")
 
+    def register(capability):
+        tried.clear()
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: capability)
+        assert export_float8_grouped_mm._register() is not None
+        return list(tried)
+
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (11, 0))
     monkeypatch.setattr(export_float8_grouped_mm, "_triton_op", lambda: triton_op)
-    assert export_float8_grouped_mm._register() is not None
-    assert stages == [3, 2] and set(tiles) == {export_float8_grouped_mm.TCGEN05_TILES}
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (12, 1))
-    tiles.clear()
-    assert export_float8_grouped_mm._register() is not None
-    assert set(tiles) == {export_float8_grouped_mm.TILES}
+    monkeypatch.setattr(export_float8_grouped_mm, "_compiled_kernel_plugin", lambda: plugin)
+    assert register((9, 0)) == [(128, 256, 128, 8, 3)]
+    refuse_above_48_kib = True
+    assert register((9, 0)) == [(128, 256, 128, 8, 3), (128, 128, 64, 4, 3)]
+    plugin, refuse_above_48_kib = False, False
+    assert register((9, 0)) == [(128, 128, 64, 4, 3)]
+    assert register((8, 9)) == [(128, 128, 64, 4, 3)]
+    assert register((11, 0)) == [(64, 256, 64, 4, 2)]
+    assert register((12, 1)) == [(128, 128, 64, 4, 3)]
+    refuse_three_stages = True
+    assert register((9, 0)) == [(128, 128, 64, 4, 3), (128, 128, 64, 4, 2)]
     monkeypatch.setattr(export_float8_grouped_mm, "_triton_op", lambda: unsupported)
     assert export_float8_grouped_mm._register() is None
 

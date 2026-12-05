@@ -35,19 +35,24 @@ import logging
 import torch
 from torch import Tensor
 
-from .export_top_k_sum import _triton_op
+from .export_top_k_sum import _compiled_kernel_plugin, _triton_op
 from .praxis_core import layers as praxis_layers
 
 logger = logging.getLogger(__name__)
 
-# (BLOCK_M, BLOCK_N, BLOCK_K). Float8 tensor cores take 32 values of K per step, so a 64 deep tile keeps them busy.
-# TensorRT gives a plugin kernel 48 KiB of shared memory, and the kernel gets the deepest pipeline that fits it:
-# 3 stages of the mma.sync tiles (32 KiB), 2 of the tcgen05 ones (40 KiB; 3 would need 60 KiB).
-TILES = (128, 128, 64)
-# tcgen05 (sm_100, sm_110): the fastest tile within 48 KiB on Jetson Thor at Praxis-1's shapes, 4% faster than
+# (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages), fastest first. Float8 tensor cores take 32 values of K per step,
+# so a 64 deep tile keeps them busy. TensorRT's AOT plugin launch gives a kernel 48 KiB of shared memory: 3 stages of
+# the mma.sync and wgmma tiles below (32 and 48 KiB), 2 of the tcgen05 ones (40 KiB). The wgmma tile's 3 stages fill
+# the 48 KiB to the byte, so 2 stages come after them. These sizes assume that Torch-TensorRT gives the kernel Triton's
+# pointer alignment hint. Without it Triton pipelines no loads, and every config fits.
+CONFIGS = ((128, 128, 64, 4, 3), (128, 128, 64, 4, 2))
+# wgmma (sm_90): 144 KiB, 26% faster on an H100 at Praxis-1's shapes than 128 x 128 x 64. Only Torch-TensorRT's
+# CompiledKernel plugin launches a kernel that needs more than 48 KiB, so sm_90 tries it only where TensorRT has that
+# plugin (the Torch-TensorRT pull request that adds the CompiledKernel plugin (pytorch/TensorRT#<NEW_PR>)).
+WGMMA_CONFIGS = ((128, 256, 128, 8, 3), *CONFIGS)
+# tcgen05 (sm_100, sm_110): the fastest config within 48 KiB on Jetson Thor at Praxis-1's shapes, 4% faster than
 # 128 x 128 x 64, which there fits only 2 stages too.
-TCGEN05_TILES = (64, 256, 64)
-NUM_STAGES = (3, 2)
+TCGEN05_CONFIGS = ((64, 256, 64, 4, 2),)
 # The most experts the kernel finds a row tile's expert among, a power of two.
 MAX_EXPERTS = 128
 # The kernel reads 16 float8 values at a time along K and writes rows of N bfloat16 values.
@@ -68,14 +73,20 @@ def _float8_grouped_mm_eager(
     )
 
 
+def _configs() -> tuple[tuple[int, int, int, int, int], ...]:
+    capability = torch.cuda.get_device_capability()
+    if capability == (9, 0):
+        return WGMMA_CONFIGS if _compiled_kernel_plugin() else CONFIGS
+    if (10, 0) <= capability < (12, 0):
+        return TCGEN05_CONFIGS
+    # Float8 tensor cores start at sm_89: below it, Triton refuses the kernel's float8 type.
+    return CONFIGS if capability >= (8, 9) else ()
+
+
 def _register() -> praxis_layers.Float8GroupedMM | None:
     triton_op = _triton_op()
-    # Float8 tensor cores start at sm_89: below it, Triton refuses the kernel's float8 type.
-    if triton_op is None or not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
+    if triton_op is None or not torch.cuda.is_available() or not (configs := _configs()):
         return None
-    block_m, block_n, block_k = (
-        TCGEN05_TILES if (10, 0) <= torch.cuda.get_device_capability() < (12, 0) else TILES
-    )
     import triton
     import triton.language as tl
 
@@ -175,7 +186,7 @@ def _register() -> praxis_layers.Float8GroupedMM | None:
             )
         return torch.ops.lerobot_praxis.float8_grouped_mm(rows, rows_scale, bank, bank_scale, offsets)
 
-    for num_stages in NUM_STAGES:
+    for block_m, block_n, block_k, num_warps, num_stages in configs:
         try:
             triton_op(
                 "lerobot_praxis::float8_grouped_mm",
@@ -183,7 +194,7 @@ def _register() -> praxis_layers.Float8GroupedMM | None:
                 signature,
                 {"MAX_EXPERTS": MAX_EXPERTS, "BLOCK_M": block_m, "BLOCK_N": block_n, "BLOCK_K": block_k},
                 # Each expert and the rows past the last offset can end in a partial row tile.
-                grid=lambda inputs, outputs: (
+                grid=lambda inputs, outputs, block_m=block_m, block_n=block_n: (
                     ((inputs[0].shape_expr[0] + block_m - 1) // block_m + inputs[2].shape_expr[0])
                     * ((inputs[2].shape_expr[1] + block_n - 1) // block_n),
                 ),
@@ -195,12 +206,12 @@ def _register() -> praxis_layers.Float8GroupedMM | None:
                     inputs[2].shape_expr[0],
                 ],
                 eager_fn=_float8_grouped_mm_eager,
-                num_warps=4,
+                num_warps=num_warps,
                 num_stages=num_stages,
             )
         except ValueError as error:
-            # More shared memory than TensorRT launches a plugin kernel with. Torch-TensorRT checks it before it
-            # registers anything, so a shallower pipeline can still register the operator.
+            # More shared memory than the launch allows the kernel on this GPU. Torch-TensorRT checks that before it
+            # registers anything, so the next config can still register the operator.
             failure: Exception = error
         except RuntimeError as error:
             # Such as a launch feature the TensorRT plugin path cannot reproduce on this GPU.
