@@ -19,17 +19,20 @@ expert order, multiplies it by its expert's float8 gate and up columns, and appl
 (`praxis_core.layers._float8_experts`). As three operations, TensorRT writes the float8 rows and both products to
 memory and reads them back. A row's float8 scale depends only on its token, so the tokens are rounded once
 (`export_float8_rows`), and the plugin is one Triton kernel that reads each token's float8 row and scale through the
-index, multiplies it by the gate and the up columns of its expert on `tcgen05` float8 tensor cores, applies both
-scales, and writes only `silu(gate) * up`. It rounds as the operator's PyTorch side does: both scaled products to
+index, multiplies it by the gate and the up columns of its expert on `tcgen05` or `wgmma` float8 tensor cores, applies
+both scales, and writes only `silu(gate) * up`. It rounds as the operator's PyTorch side does: both scaled products to
 bfloat16, then the SiLU, then the product. Its results differ from that side only in the order of the products'
 float32 sums, in where the scales apply (that side scales the float8 values before it multiplies them on GPUs where
 PyTorch has no float8 grouped GEMM), and in the last bit of the SiLU's exponential.
 
-The kernel needs `tcgen05` (sm_100 and sm_110), which keeps both products in tensor memory. Other tensor cores keep
-them in registers, so their tiles hold half as many rows, and the separate operations run instead.
+`tcgen05` (sm_100 and sm_110) keeps both products in tensor memory. `wgmma` (sm_90) keeps them in registers, and the
+tile that keeps its tensor cores busy needs 144 KiB of shared memory when Triton may assume aligned pointers, as with
+the alignment hint of pytorch/TensorRT#4875 (32 KiB without it, unpipelined). Only Torch-TensorRT's CompiledKernel
+plugin launches more than 48 KiB (pytorch/TensorRT#<NEW_PR>), so sm_90 registers the plugin only where TensorRT has
+it. On other GPUs, and when the plugin does not build, the separate operations run instead.
 
-Importing this module registers the operator `lerobot_praxis::float8_gate_up` if the GPU has `tcgen05` and the
-installed Torch-TensorRT makes TensorRT plugins of Triton kernels, lets them use tensor memory and builds this one.
+Importing this module registers the operator `lerobot_praxis::float8_gate_up` if the GPU has `tcgen05` or `wgmma` and
+the installed Torch-TensorRT makes TensorRT plugins of Triton kernels and builds this one.
 `FLOAT8_GATE_UP` is then a `praxis_core.layers.Float8GateUp` that calls it, and None otherwise. A part that traces it
 names this module in its `operator_modules`.
 """
@@ -42,15 +45,19 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import Tensor
 
-from .export_top_k_sum import _triton_op
+from .export_top_k_sum import _compiled_kernel_plugin, _triton_op
 from .praxis_core import layers as praxis_layers
 
 logger = logging.getLogger(__name__)
 
-# Each program computes the same columns of gate and of up, in two accumulators in tensor memory. Float8 tensor cores
-# take 32 values of K per step, so a 64 deep tile keeps them busy, and 2 pipeline stages of these tiles fit the
-# 48 KiB of shared memory TensorRT gives a plugin kernel (40 KiB; 3 would need 60 KiB).
-BLOCK_M, BLOCK_N, BLOCK_K, NUM_WARPS, NUM_STAGES = 64, 128, 64, 4, 2
+# (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages). Each program computes the same columns of gate and of up, in
+# two accumulators. Float8 tensor cores take 32 values of K per step. With tcgen05 the accumulators are in tensor
+# memory, and 2 pipeline stages of 64 deep tiles fit the 48 KiB of shared memory TensorRT's AOT plugin launch gives a
+# kernel (40 KiB; 3 would need 60 KiB).
+TCGEN05_CONFIG = (64, 128, 64, 4, 2)
+# wgmma (sm_90) keeps the accumulators in registers; 3 stages of 128 x 128 x 128 tiles need 144 KiB, which only
+# Torch-TensorRT's CompiledKernel plugin launches.
+WGMMA_CONFIG = (128, 128, 128, 8, 3)
 # The most experts the kernel finds a row tile's expert among, a power of two.
 MAX_EXPERTS = 128
 # The kernel reads 16 float8 values at a time along K and writes rows of bfloat16 values 16 at a time.
@@ -75,15 +82,18 @@ def _float8_gate_up_eager(
     return F.silu(gate) * up
 
 
-def _has_tcgen05() -> bool:
-    major, minor = torch.cuda.get_device_capability()
-    return 100 <= major * 10 + minor < 120
+def _config() -> tuple[int, int, int, int, int] | None:
+    capability = torch.cuda.get_device_capability()
+    if capability == (9, 0):
+        return WGMMA_CONFIG if _compiled_kernel_plugin() else None
+    return TCGEN05_CONFIG if (10, 0) <= capability < (12, 0) else None
 
 
 def _register() -> praxis_layers.Float8GateUp | None:
     triton_op = _triton_op()
-    if triton_op is None or not torch.cuda.is_available() or not _has_tcgen05():
+    if triton_op is None or not torch.cuda.is_available() or (config := _config()) is None:
         return None
+    block_m, block_n, block_k, num_warps, num_stages = config
     import triton
     import triton.language as tl
 
@@ -201,11 +211,11 @@ def _register() -> praxis_layers.Float8GateUp | None:
             "lerobot_praxis::float8_gate_up",
             float8_gate_up_kernel,
             signature,
-            {"MAX_EXPERTS": MAX_EXPERTS, "BLOCK_M": BLOCK_M, "BLOCK_N": BLOCK_N, "BLOCK_K": BLOCK_K},
+            {"MAX_EXPERTS": MAX_EXPERTS, "BLOCK_M": block_m, "BLOCK_N": block_n, "BLOCK_K": block_k},
             # Each expert and the rows past the last offset can end in a partial row tile.
             grid=lambda inputs, outputs: (
-                ((inputs[2].shape_expr[0] + BLOCK_M - 1) // BLOCK_M + inputs[3].shape_expr[0])
-                * ((inputs[4].shape_expr[2] + BLOCK_N - 1) // BLOCK_N),
+                ((inputs[2].shape_expr[0] + block_m - 1) // block_m + inputs[3].shape_expr[0])
+                * ((inputs[4].shape_expr[2] + block_n - 1) // block_n),
             ),
             meta_fn=_float8_gate_up_meta,
             extra_args_fn=lambda inputs, outputs: [
@@ -215,13 +225,17 @@ def _register() -> praxis_layers.Float8GateUp | None:
                 inputs[3].shape_expr[0],
             ],
             eager_fn=_float8_gate_up_eager,
-            num_warps=NUM_WARPS,
-            num_stages=NUM_STAGES,
+            num_warps=num_warps,
+            num_stages=num_stages,
         )
     except (ValueError, RuntimeError) as error:
-        # Such as more shared memory than TensorRT launches a plugin kernel with, or a launch feature the
+        # Such as more shared memory than this Torch-TensorRT launches a plugin kernel with, or a launch feature the
         # plugin path cannot reproduce on this GPU.
-        logger.warning("The float8 gate and up plugin does not build for this GPU: %s", error)
+        logger.warning(
+            "Torch-TensorRT does not build the float8 gate and up plugin, so the experts gather their rows and run "
+            "the grouped GEMM and SwiGLU apart: %s",
+            error,
+        )
         return None
     return float8_gate_up
 

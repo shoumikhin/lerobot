@@ -1246,6 +1246,44 @@ def test_the_float8_grouped_gemm_plugin_multiplies_as_pytorch_does_inside_tensor
     torch.testing.assert_close(compiled(*inputs), expected, rtol=1e-2, atol=1e-2)
 
 
+def test_the_float8_gate_up_plugin_registers_on_tcgen05_and_wgmma(monkeypatch, caplog):
+    """tcgen05 keeps its 40 KiB config. wgmma (sm_90) takes 144 KiB, only where TensorRT has Torch-TensorRT's
+    CompiledKernel plugin, and a launch that refuses it leaves the separate grouped GEMM and SwiGLU. Other GPUs never
+    register the plugin."""
+    pytest.importorskip("triton")
+    from lerobot.policies.praxis import export_float8_gate_up
+
+    tried = []
+    plugin, refuse_above_48_kib = True, False
+
+    def triton_op(name, kernel, signature, constexprs, *, num_warps, num_stages, **kwargs):
+        tried.append(
+            (constexprs["BLOCK_M"], constexprs["BLOCK_N"], constexprs["BLOCK_K"], num_warps, num_stages)
+        )
+        if refuse_above_48_kib and constexprs["BLOCK_K"] > 64:
+            raise ValueError("triton_op needs 147456 bytes of dynamic shared memory")
+
+    def register(capability):
+        tried.clear()
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: capability)
+        return export_float8_gate_up._register()
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(export_float8_gate_up, "_triton_op", lambda: triton_op)
+    monkeypatch.setattr(export_float8_gate_up, "_compiled_kernel_plugin", lambda: plugin)
+    assert register((9, 0)) is not None and tried == [(128, 128, 128, 8, 3)]
+    assert register((11, 0)) is not None and tried == [(64, 128, 64, 4, 2)]
+    for capability in ((8, 0), (8, 7), (8, 9), (12, 0), (12, 1)):
+        assert register(capability) is None and tried == []
+    plugin = False
+    assert register((9, 0)) is None and tried == []
+    assert register((11, 0)) is not None and tried == [(64, 128, 64, 4, 2)]
+    plugin, refuse_above_48_kib = True, True
+    with caplog.at_level(logging.WARNING, logger=export_float8_gate_up.__name__):
+        assert register((9, 0)) is None and tried == [(128, 128, 128, 8, 3)]
+    assert "Torch-TensorRT does not build the float8 gate and up plugin" in caplog.text
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the plugin runs on CUDA")
 def test_the_float8_gate_up_plugin_computes_as_pytorch_does_inside_tensorrt():
     torch_tensorrt = _need_triton_op()
