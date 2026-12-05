@@ -41,6 +41,7 @@ from lerobot.policies.praxis.praxis_core import layers as praxis_layers, vae
 from lerobot.policies.praxis.praxis_core.action_expert import (
     ActionExpert,
     build_trunk_rope_masks,
+    run_expert_on_taps_k,
     trunk_cross_attention_blocks,
 )
 from lerobot.policies.praxis.praxis_core.backbone import teacher_forcing_mask
@@ -1152,6 +1153,60 @@ def test_the_decoder_gives_each_window_of_a_batch_its_velocity_alone(device: str
         )
     for velocity, batched in zip(alone, batch.split(1), strict=True):
         torch.testing.assert_close(batched, velocity)
+
+
+def test_a_chunk_without_the_noised_chunks_before_it_gets_its_whole_window_outputs() -> None:
+    """No other token attends a noised chunk, so with the noised chunk before the last left out, the last one gets
+    the encoder output, the taps and the action velocity of the whole window (float32: the attention sums in
+    another order)."""
+    model = make_tiny_policy(seed=6, dtype=torch.float32).model
+    expert = model.action_expert
+    generator = torch.Generator().manual_seed(0)
+    text = torch.randn(1, 3, TEXT_DIM, generator=generator)
+    anchor, clean, noised = (torch.randn(1, 192, frames, 1, 4, generator=generator) for frames in (1, 3, 6))
+    timesteps = torch.rand(1, 2, generator=generator)
+    actions = torch.randn(1, 6, expert.action_patch_dim, generator=generator)
+    proprio = torch.randn(1, 2, expert.embed_proprio.in_features, generator=generator)
+
+    def run(first_chunk: int) -> tuple[torch.Tensor, list[torch.Tensor], torch.Tensor]:
+        ((cond, taps),) = model.backbone.encoder.forward_chunk_causal_pair(
+            [text],
+            anchor,
+            clean,
+            noised[:, :, 3 * first_chunk :],
+            timesteps[:, first_chunk:],
+            first_chunk=first_chunk,
+        )
+        start, length = taps.noised_span
+        velocity = run_expert_on_taps_k(
+            expert,
+            taps.taps,
+            taps.embeddings,
+            taps.rope_ids,
+            global_spans=taps.global_spans,
+            noised_span=taps.noised_span,
+            clean_span=taps.clean_span,
+            n_chunks=taps.n_chunks,
+            frames_per_chunk=taps.frames_per_chunk,
+            tokens_per_frame=taps.tokens_per_frame,
+            noised_actions=actions[:, 3 * first_chunk :],
+            action_t_per_chunk=timesteps[:, first_chunk:],
+            proprio_per_chunk=proprio[:, first_chunk:],
+            first_chunk=first_chunk,
+        )
+        # The last chunk's rows of the taps: 3 frames of 4 tokens.
+        return (
+            cond[:, -3:],
+            [tap[:, start + length - 12 : start + length] for tap in taps.taps],
+            velocity[:, -3:],
+        )
+
+    with torch.no_grad():
+        whole, alone = run(0), run(1)
+    torch.testing.assert_close(alone[0], whole[0])
+    for tap_alone, tap_whole in zip(alone[1], whole[1], strict=True):
+        torch.testing.assert_close(tap_alone, tap_whole)
+    torch.testing.assert_close(alone[2], whole[2])
 
 
 def test_the_encoder_context_cache_runs_only_the_noised_tokens_after_the_first_call(

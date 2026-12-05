@@ -209,6 +209,7 @@ def chunk_causal_positions(
     noised_thw: tuple[int, int, int],
     num_clean_frames: int,
     shifts: tuple[int, int, int] = (0, 0, 0),
+    noised_start: int = 0,
 ) -> Tensor:
     """Return the encoder rotary positions of the chunk-causal layout.
 
@@ -217,15 +218,19 @@ def chunk_causal_positions(
     block 1 (positions ``FRAME_STRIDE + 1 ..``) and the noised frames start at
     frame block 2. Clean frame j has the positions of noised frame j.
     ``shifts`` adds ``(anchor, text, video)`` offsets: the random offsets of
-    training. The clean frames move with the noised frames.
+    training. The clean frames move with the noised frames. The noised frames
+    start at frame ``noised_start`` of the window, when the noised frames
+    before it are left out (LeRobot addition).
     """
     anchor_shift, text_shift, video_shift = shifts
     regs = torch.zeros(num_registers, dtype=torch.int64)
     anchor = video_positions(1, *anchor_hw, start=anchor_shift)
     text = torch.arange(1, num_text + 1) + FRAME_STRIDE + text_shift
-    noised = video_positions(*noised_thw, start=2 * FRAME_STRIDE + video_shift)
-    tokens_per_frame = noised_thw[1] * noised_thw[2]
-    clean = noised[: num_clean_frames * tokens_per_frame]
+    frames, height, width = noised_thw
+    window = video_positions(noised_start + frames, height, width, start=2 * FRAME_STRIDE + video_shift)
+    tokens_per_frame = height * width
+    noised = window[noised_start * tokens_per_frame :]
+    clean = window[: num_clean_frames * tokens_per_frame]
     return torch.cat([regs, anchor, text, noised, clean])
 
 
@@ -282,13 +287,13 @@ _TF_KINDS = ("global", "noised", "clean")
 
 
 def _tf_token_info(
-    slots: Sequence[tuple[str, int, int]], chunk_size: int, clean_past: bool
+    slots: Sequence[tuple[str, int, int]], chunk_size: int, clean_past: bool, noised_start: int = 0
 ) -> tuple[list[int], list[bool], list[bool]]:
     """Return the per-token frame id, clean flag and chunk-causal flag.
 
     Global tokens have the frame id -1. A noised token has the index of its
-    frame. A clean token has the first frame id of its chunk, moved past all
-    noised frames when ``clean_past`` is false.
+    frame, counted from ``noised_start``. A clean token has the first frame id
+    of its chunk, moved past all noised frames when ``clean_past`` is false.
     """
     offset = 0 if clean_past else _FAR_FRAME * chunk_size
     frame_ids: list[int] = []
@@ -302,7 +307,7 @@ def _tf_token_info(
             frame_ids += [-1] * n
         elif kind == "noised":
             for f in range(frames):
-                frame_ids += [f] * tokens_per_frame
+                frame_ids += [noised_start + f] * tokens_per_frame
         else:
             for f in range(frames):
                 frame_ids += [(f // chunk_size) * chunk_size + offset] * tokens_per_frame
@@ -382,6 +387,7 @@ def teacher_forcing_mask(
     block_size: int,
     device: torch.device,
     full_blocks: bool,
+    noised_start: int = 0,
 ) -> BlockMask:
     """Build the teacher-forcing attention mask of the chunk-causal layout.
 
@@ -398,9 +404,11 @@ def teacher_forcing_mask(
     * A clean token never attends a noised token.
 
     With ``full_blocks`` the mask also lists the tiles where every pair
-    attends as full blocks. The flash attention backend needs them.
+    attends as full blocks. The flash attention backend needs them. The
+    noised frames start at frame ``noised_start`` of the window, when the
+    noised frames before it are left out (LeRobot addition).
     """
-    frame_ids, is_clean, is_bc = _tf_token_info(slots, chunk_size, clean_past)
+    frame_ids, is_clean, is_bc = _tf_token_info(slots, chunk_size, clean_past, noised_start)
     total_len = len(frame_ids)
     bs = block_size
     cs = chunk_size
@@ -526,6 +534,7 @@ class _TeacherForcingMaskCache:
         clean_past: bool,
         device: torch.device,
         full_blocks: bool,
+        noised_start: int = 0,
     ) -> BlockMask | AttentionBlocks:
         split = flex_attention_mode() == "split"
         key = (
@@ -536,10 +545,13 @@ class _TeacherForcingMaskCache:
             str(device),
             full_blocks,
             split,
+            noised_start,
         )
         mask = self._entries.pop(key, None)
         if mask is None:
-            mask = teacher_forcing_mask(slots, chunk_size, clean_past, self.block_size, device, full_blocks)
+            mask = teacher_forcing_mask(
+                slots, chunk_size, clean_past, self.block_size, device, full_blocks, noised_start
+            )
             if split:
                 mask = AttentionBlocks.from_block_mask(mask)
         self._entries[key] = mask
@@ -624,6 +636,7 @@ class EncoderTower(nn.Module):
         timesteps: Tensor,
         rope_shifts: tuple[int, int, int] = (0, 0, 0),
         contexts: Sequence[ContextCache] | None = None,
+        first_chunk: int = 0,
     ) -> list[tuple[Tensor, TapFeatures]]:
         """``forward_chunk_causal`` for each text of ``texts``, such as the guided and the unguided pass.
 
@@ -636,6 +649,12 @@ class EncoderTower(nn.Module):
         runs only the noised tokens and takes the other tokens' keys, values, outputs and taps from the cache.
         The noised tokens' own mask comes from the masks' runs, so outside the split flex attention every
         call runs the whole sequence.
+
+        With ``first_chunk``, the window's noised chunks before it are left out (LeRobot addition):
+        ``noised`` and ``timesteps`` hold the noised chunks from ``first_chunk`` on, and ``clean`` still the
+        clean copies of all chunks but the last. No other token attends a noised chunk, so every token gets
+        what it gets in the whole window up to rounding: attention sums over fewer keys, and NVFP4 experts'
+        activation scales span every token they get.
         """
         kk = int(timesteps.shape[1])
         frames, height, width = (int(d) for d in noised.shape[2:])
@@ -643,8 +662,10 @@ class EncoderTower(nn.Module):
             raise ValueError(f"{frames} noised frames do not split into {kk} chunks")
         chunk = frames // kk
         n_clean_frames = 0 if clean is None else int(clean.shape[2])
-        if n_clean_frames != (kk - 1) * chunk:
-            raise ValueError(f"{kk} chunks need {(kk - 1) * chunk} clean frames, got {n_clean_frames}")
+        if n_clean_frames != (first_chunk + kk - 1) * chunk:
+            raise ValueError(
+                f"{first_chunk + kk} chunks need {(first_chunk + kk - 1) * chunk} clean frames, got {n_clean_frames}"
+            )
         tpf = height * width
         # One projection call per input, as in the original implementation.
         anchor_tok = self.input_projections[VIDEO](anchor).flatten(1, -2)
@@ -656,8 +677,10 @@ class EncoderTower(nn.Module):
         video_parts = [noised_tok]
         if clean is not None:
             clean_tok = self.input_projections[VIDEO](clean).flatten(1, -2)
-            t_clean = self.t_embedding(torch.zeros_like(timesteps))
-            video_parts.append(self._chunk_modulate(clean_tok, t_clean, [chunk * tpf] * (kk - 1)))
+            t_clean = self.t_embedding(timesteps.new_zeros(1, first_chunk + kk))
+            video_parts.append(
+                self._chunk_modulate(clean_tok, t_clean, [chunk * tpf] * (first_chunk + kk - 1))
+            )
 
         n_reg = self.registers.size(1)
         n_anchor = anchor_tok.size(1)
@@ -675,6 +698,7 @@ class EncoderTower(nn.Module):
                 (frames, height, width),
                 n_clean_frames,
                 rope_shifts,
+                first_chunk * chunk,
             )
             positions = positions.unsqueeze(0).to(x.device)
             slots = [
@@ -685,7 +709,9 @@ class EncoderTower(nn.Module):
             ]
             if n_clean:
                 slots.append(("clean", n_clean_frames, tpf))
-            mask = self._tf_masks.get(slots, chunk, True, x.device, _full_blocks(self.core))
+            mask = self._tf_masks.get(
+                slots, chunk, True, x.device, _full_blocks(self.core), first_chunk * chunk
+            )
             inputs.append((x, positions, mask, n_text))
 
         core_inputs = [(x, positions, mask) for x, positions, mask, _ in inputs]

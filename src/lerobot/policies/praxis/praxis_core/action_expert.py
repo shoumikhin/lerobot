@@ -841,6 +841,7 @@ class ActionExpert(nn.Module):
         num_noised_frames: int,
         tokens_per_frame: int,
         window_size: int,
+        first_chunk: int = 0,
     ) -> torch.Tensor:
         """Predict the action velocity ``(1, T, action_patch_dim)``.
 
@@ -863,6 +864,9 @@ class ActionExpert(nn.Module):
             num_noised_frames: noised latent frames in ``trunk_features``.
             tokens_per_frame: tokens per latent frame.
             window_size: how many frames before its chunk a query can read.
+            first_chunk: the window's chunk of the first noised chunk, whose
+                ``future_chunk_embed`` row the chunk reads, when the noised
+                chunks before it are left out (LeRobot addition).
         """
         rope = self.rope_table
         if len(trunk_features) != self.num_cross_layers:
@@ -883,8 +887,7 @@ class ActionExpert(nn.Module):
 
         # Expert sequence: [proprio | future tokens | actions].
         act = self.action_encoder(noised_action_latents, a_t)
-        # The future_chunk_embed rows start at row 0.
-        chunk_rows = range(num_chunks)
+        chunk_rows = range(first_chunk, first_chunk + num_chunks)
         if chunk_rows.stop > self.future_chunk_embed.num_embeddings:
             raise ValueError(f"future_chunk_embed rows {chunk_rows} out of range")
         fut = self.future_tokens[None, None].expand(b, num_chunks, -1, -1)
@@ -1008,6 +1011,7 @@ def run_expert_on_taps_k(
     noised_actions: torch.Tensor,
     action_t_per_chunk: torch.Tensor,
     proprio_per_chunk: torch.Tensor,
+    first_chunk: int = 0,
 ) -> torch.Tensor:
     """Run a trunk-rope expert on the taps of one chunk-causal encoder forward.
 
@@ -1024,13 +1028,18 @@ def run_expert_on_taps_k(
             ``text``). The expert reads them in ``expert.global_order``.
         noised_span: the noised frames, ``frames_per_chunk * n_chunks`` frames.
         clean_span: the clean frames, ``frames_per_chunk * (n_chunks - 1)``
-            frames, or None when ``n_chunks == 1``.
+            frames (see ``first_chunk``), or None when there are none.
         n_chunks: chunks in the window (K' = context depth + 1).
         frames_per_chunk: latent frames (and action tokens) per chunk.
         tokens_per_frame: tokens per latent frame.
         noised_actions: ``(1, frames_per_chunk * n_chunks, action_patch_dim)``.
         action_t_per_chunk: ``(1, n_chunks)`` flow time of each chunk.
         proprio_per_chunk: ``(1, n_chunks, proprio_patch_dim)`` boundary poses.
+        first_chunk: the window's chunk of the first noised chunk, when the
+            encoder left out the noised chunks before it (LeRobot addition).
+            The clean frames are then ``frames_per_chunk * (first_chunk +
+            n_chunks - 1)`` frames. Above 0, it takes one noised chunk
+            (``n_chunks`` 1), the layout ``noised_frame_offset`` knows.
 
     Returns:
         The action velocity ``(1, T, action_patch_dim)`` in the taps dtype.
@@ -1044,7 +1053,7 @@ def run_expert_on_taps_k(
     if set(global_spans) != set(expert.global_order):
         raise ValueError(f"global spans {sorted(global_spans)} != {sorted(expert.global_order)}")
     n_noised = frames_per_chunk * n_chunks
-    n_clean = frames_per_chunk * (n_chunks - 1)
+    n_clean = frames_per_chunk * (first_chunk + n_chunks - 1)
     if noised_span[1] != n_noised * tokens_per_frame:
         raise ValueError(f"noised span {noised_span} for {n_noised} frames")
     clean_len = 0 if clean_span is None else clean_span[1]
@@ -1084,4 +1093,5 @@ def run_expert_on_taps_k(
         num_noised_frames=n_noised,
         tokens_per_frame=tokens_per_frame,
         window_size=n_clean + n_noised,
+        first_chunk=first_chunk,
     )
