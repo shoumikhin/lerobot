@@ -200,7 +200,8 @@ class ExportConfig:
     # than build them into the program. The compiler then builds a program without a copy of its weights, which
     # lowers the memory the export needs. Not with a `quantize` mode of the backend, which keeps the weights in
     # modules of its own. A recipe can choose a program's weight inputs itself, whatever this option says, such as
-    # weights several programs share.
+    # weights several programs share. With TensorRT, Praxis-1's recipe chooses for its encode and sample programs, so
+    # this option does not change them.
     weights_as_inputs: bool = False
     # INFO logs each step of the export and how long it took; DEBUG adds the logs of torch.export, ExecuTorch and
     # the backend's compiler.

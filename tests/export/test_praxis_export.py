@@ -162,6 +162,25 @@ def test_export_says_when_its_torch_tensorrt_cannot_make_the_top_k_sum_plugin(mo
     assert warned == (not kernels)
 
 
+def use_test_backend_as_tensorrt(monkeypatch):
+    """Export with the test backend standing in for TensorRT, every step in this process."""
+    compile = TorchTestBackend.compile
+
+    def run_step_in_this_process(work, name, request):
+        # Through JSON, as between processes.
+        return json.loads(json.dumps(worker.STEPS[request["step"]](json.loads(json.dumps(request)))))
+
+    # TensorRT's compile takes the parts' compile options, which the test backend has no use for.
+    monkeypatch.setattr(
+        TorchTestBackend, "compile", lambda self, program, path, **options: compile(self, program, path)
+    )
+    monkeypatch.setattr(export_praxis, "ExecuTorchTensorRTConfig", TorchTestBackend)
+    monkeypatch.setattr(export_praxis, "_check_torch_tensorrt", lambda cfg: None)
+    monkeypatch.setattr(export_praxis, "torch_tensorrt_has_setting", lambda name: True)
+    monkeypatch.setattr(lerobot_export, "_run_step", run_step_in_this_process)
+    monkeypatch.setattr(worker, "set_log_level", lambda level: None)
+
+
 def test_the_compile_options_of_sample_reach_only_its_program(tmp_path, monkeypatch):
     """Through the trace and compile steps of an export, with the test backend standing in for TensorRT."""
     tiny_praxis.save_checkpoint(tmp_path / "checkpoint")
@@ -173,16 +192,8 @@ def test_the_compile_options_of_sample_reach_only_its_program(tmp_path, monkeypa
         seen[path.stem] = options
         return compile(self, program, path)
 
-    def run_step_in_this_process(work, name, request):
-        # Through JSON, as between processes.
-        return json.loads(json.dumps(worker.STEPS[request["step"]](json.loads(json.dumps(request)))))
-
+    use_test_backend_as_tensorrt(monkeypatch)
     monkeypatch.setattr(TorchTestBackend, "compile", compile_and_record)
-    monkeypatch.setattr(export_praxis, "ExecuTorchTensorRTConfig", TorchTestBackend)
-    monkeypatch.setattr(export_praxis, "_check_torch_tensorrt", lambda cfg: None)
-    monkeypatch.setattr(export_praxis, "torch_tensorrt_has_setting", lambda name: True)
-    monkeypatch.setattr(lerobot_export, "_run_step", run_step_in_this_process)
-    monkeypatch.setattr(worker, "set_log_level", lambda level: None)
     export(
         [
             "--backend.type=torch_test",
@@ -193,8 +204,8 @@ def test_the_compile_options_of_sample_reach_only_its_program(tmp_path, monkeypa
     )
     moe = {"compile_options": {"grouped_mm_kernel": True}}
     assert seen == {
-        name: moe if name == "sample" else {}
-        for name in ("encode", "start", "sample", "actions", "actions_first")
+        name: moe if name in export_praxis.MOE_PARTS else {}
+        for name in ("encode", "start", "sample_first", "sample", "actions", "actions_first")
     }
 
 
@@ -212,8 +223,20 @@ def test_bundle_plays_the_policys_first_chunks(tmp_path, monkeypatch, bimanual):
         ]
     )
     manifest = Bundle.read(tmp_path / "bundle").manifest
-    assert sorted(manifest.programs) == ["actions", "actions_first", "encode", "sample", "start"]
-    assert [run.program for run in manifest.first_runs[0]] == ["encode", "start", "sample", "actions_first"]
+    assert sorted(manifest.programs) == [
+        "actions",
+        "actions_first",
+        "encode",
+        "sample",
+        "sample_first",
+        "start",
+    ]
+    assert [run.program for run in manifest.first_runs[0]] == [
+        "encode",
+        "start",
+        "sample_first",
+        "actions_first",
+    ]
     assert [run.program for run in manifest.runs] == ["encode", "start", "sample", "actions"]
     assert set(manifest.history.values()) == {22}
     assert manifest.task == tiny_praxis.TASK
@@ -237,6 +260,7 @@ def make_recipe(path, monkeypatch, **overrides) -> PraxisExportRecipe:
         task=tiny_praxis.TASK,
         tolerance=None,
         quantize=None,
+        weights_as_inputs=False,
     )
     return PraxisExportRecipe(policy, preprocessor, postprocessor, cfg)
 
@@ -266,7 +290,7 @@ def test_parts_play_the_policys_actions_with_other_sampler_settings(tmp_path, mo
     """The parts must play the policy's actions over the test case, which `parts` checks before it yields them."""
     recipe = make_recipe(tmp_path / "checkpoint", monkeypatch, **settings)
     parts = {part.name: part for part in recipe.parts()}
-    assert list(parts) == ["encode", "start", "sample", "actions_first", "actions"]
+    assert list(parts) == ["encode", "start", "sample_first", "sample", "actions_first", "actions"]
     assert hasattr(parts["sample"].module, "decoder") == (settings.get("num_steps", 2) > 1)
 
 
@@ -425,7 +449,7 @@ def test_sample_is_checked_on_its_own_in_bfloat16(tmp_path, monkeypatch, dtype):
     broken one, so `sample` is checked on its own. No rerun measures the other parts' rounding."""
     parts = list(make_recipe(tmp_path / "checkpoint", monkeypatch, dtype=dtype).parts())
     checked = {part.name for part in parts if part.check is not None}
-    assert checked == ({"sample"} if dtype == torch.bfloat16 else set())
+    assert checked == (set(export_praxis.MOE_PARTS) if dtype == torch.bfloat16 else set())
     for part in parts:
         if part.check is not None:
             assert part.check.failures(part.name, part.check.outputs) == []
@@ -451,11 +475,47 @@ def test_the_parts_with_mixture_of_experts_layers_ask_for_tensorrts_grouped_matr
         for part in parts
         if any(isinstance(module, praxis_layers.MoEFeedForward) for module in part.module.modules())
     }
-    assert moe == {"sample"}
+    assert moe == set(export_praxis.MOE_PARTS)
     asks = isinstance(backend, ExecuTorchTensorRTConfig) and has_setting
     assert {part.name: part.compile_options for part in parts} == {
         part.name: {"grouped_mm_kernel": True} if asks and part.name in moe else {} for part in parts
     }
+
+
+@pytest.mark.parametrize(
+    ("backend", "weights_as_inputs"),
+    [
+        (ExecuTorchTensorRTConfig(), False),
+        (ExecuTorchTensorRTConfig(), True),
+        (ExecuTorchCUDAConfig(), False),
+        (ExecuTorchCUDAConfig(), True),
+        (SimpleNamespace(device="cpu"), False),
+    ],
+    ids=["tensorrt", "tensorrt_weights_as_inputs", "cuda", "cuda_weights_as_inputs", "cpu"],
+)
+def test_on_cuda_the_sample_parts_take_only_the_expert_banks_as_inputs(
+    tmp_path, monkeypatch, backend, weights_as_inputs
+):
+    """The two sample programs share the banks and build the other weights in. The CUDA backend takes every weight
+    as an input with --weights_as_inputs, and off CUDA the programs follow the option."""
+    recipe = make_recipe(tmp_path / "checkpoint", monkeypatch)
+    recipe.cfg.backend = backend
+    recipe.cfg.weights_as_inputs = weights_as_inputs
+    tensorrt = isinstance(backend, ExecuTorchTensorRTConfig)
+    for part in recipe.parts():
+        if part.name in export_praxis.MOE_PARTS:
+            if not tensorrt and (weights_as_inputs or backend.device != "cuda"):
+                assert part.input_weight_modules is None
+                continue
+            banks = {
+                f"{part.name}.{path}.{name}"
+                for path, layer in part.module.named_modules()
+                if isinstance(layer, praxis_layers.RoutedExperts)
+                for name in layer.state_dict()
+            }
+            assert banks and set(worker._weights_as_inputs(part, "cpu")[1]) == banks
+        elif part.name == "encode":
+            assert (part.input_weight_modules == ()) == tensorrt
 
 
 def test_the_encode_part_encodes_the_executed_chunk_in_one_pass(tmp_path, monkeypatch):
@@ -507,7 +567,9 @@ def test_with_tensorrt_in_bfloat16_the_parts_trace_the_top_k_sum_as_one_plugin(t
     assert praxis_layers._TOP_K_SUM is None
     # The compile step registers the plugin's operator before it loads the program.
     assert {part.name: part.operator_modules for part in parts} == {
-        part.name: (export_praxis.TOP_K_SUM_MODULE,) if bfloat16 and part.name == "sample" else ()
+        part.name: (export_praxis.TOP_K_SUM_MODULE,)
+        if bfloat16 and part.name in export_praxis.MOE_PARTS
+        else ()
         for part in parts
     }
 
@@ -541,7 +603,9 @@ def test_with_tensorrt_in_bfloat16_the_parts_trace_the_row_gather_as_one_plugin(
     assert praxis_layers._TAKE_ROWS is None
     # The compile step registers the plugin's operator before it loads the program.
     assert {part.name: part.operator_modules for part in parts} == {
-        part.name: (export_praxis.TAKE_ROWS_MODULE,) if bfloat16 and part.name == "sample" else ()
+        part.name: (export_praxis.TAKE_ROWS_MODULE,)
+        if bfloat16 and part.name in export_praxis.MOE_PARTS
+        else ()
         for part in parts
     }
 
@@ -1267,7 +1331,7 @@ def test_the_sample_decoder_decodes_a_chunk_alone_as_in_the_whole_window(tmp_pat
     recipe = make_recipe(tmp_path / "checkpoint", monkeypatch)
     parts = {part.name: part for part in recipe.parts()}
     sample = parts["sample"].module
-    anchor, clean, video, _, proprio, _, _, time, *_ = parts["sample"].example_inputs
+    anchor, video, _, _, clean, _, time, *_ = parts["sample"].example_inputs
     chunks = export_praxis.WINDOW_CHUNKS
     constants = recipe.plan().constants
     ropes = [torch.from_numpy(constants[f"decoder_rope_{chunk}"]) for chunk in range(chunks)]
@@ -1292,20 +1356,45 @@ def test_the_sample_decoder_decodes_a_chunk_alone_as_in_the_whole_window(tmp_pat
                     assert (alone - expected).abs().max() > 1e-2
 
 
-def test_each_chunk_decodes_and_steps_only_the_chunk_it_plays(tmp_path, monkeypatch):
-    """The first chunk after a reset picks the first chunk of the window, every later one the second, and
-    `sample` moves only the picked chunk's latents."""
+def test_each_chunk_runs_the_sample_program_of_the_chunk_it_plays(tmp_path, monkeypatch):
+    """The first chunk after a reset plays the first chunk of the window and every later one the second, each with
+    the decoder table of its chunk; only the second reads the clean latents. Each steps only its chunk."""
     recipe = make_recipe(tmp_path / "checkpoint", monkeypatch)
     plan = recipe.plan()
-    for runs, played in ((plan.first_runs[0], 0), (plan.runs, 1)):
-        (run,) = (run for run in runs if run.program == "sample")
-        assert run.inputs[5:7] == [f"played_{played}", f"decoder_rope_{played}"]
-    part = next(part for part in recipe.parts() if part.name == "sample")
-    video, played = part.example_inputs[2], part.example_inputs[5]
-    with torch.no_grad(), recipe._plain_pytorch():
-        moved = part.module(*part.example_inputs)[0]
-    chunks = export_praxis.WINDOW_CHUNKS
-    for chunk, (before, after) in enumerate(
-        zip(video.chunk(chunks, dim=2), moved.chunk(chunks, dim=2), strict=True)
-    ):
-        assert torch.equal(before, after) != bool(played[chunk])
+    parts = {part.name: part for part in recipe.parts()}
+    for runs, name, played in ((plan.first_runs[0], "sample_first", 0), (plan.runs, "sample", 1)):
+        (run,) = (run for run in runs if run.program.startswith("sample"))
+        assert run.program == name
+        assert f"decoder_rope_{played}" in run.inputs
+        assert (export_praxis.CLEAN in run.inputs) == bool(played)
+        video, actions = parts[name].example_inputs[1:3]
+        with torch.no_grad(), recipe._plain_pytorch():
+            moved_video, moved_actions = parts[name].module(*parts[name].example_inputs)[:2]
+        assert moved_video.shape == video.chunk(export_praxis.WINDOW_CHUNKS, dim=2)[played].shape
+        assert moved_actions.shape == actions.chunk(export_praxis.WINDOW_CHUNKS)[played].shape
+
+
+@pytest.mark.parametrize("tensorrt", [False, True], ids=["weights_as_inputs", "tensorrt"])
+def test_both_sample_programs_read_one_copy_of_their_weights(tmp_path, monkeypatch, tensorrt):
+    """With --weights_as_inputs, of all their weights; with TensorRT, without the option, of the expert banks."""
+    tiny_praxis.save_checkpoint(tmp_path / "checkpoint")
+    use_plugins(monkeypatch, "torch_backend", "tiny_praxis")
+    if tensorrt:
+        tiny_praxis.use_tiny_praxis(monkeypatch)
+        use_test_backend_as_tensorrt(monkeypatch)
+    export(
+        [
+            "--backend.type=torch_test",
+            f"--policy.path={tmp_path / 'checkpoint'}",
+            f"--output_dir={tmp_path / 'bundle'}",
+            f"--task={tiny_praxis.TASK}",
+            *([] if tensorrt else ["--weights_as_inputs=true"]),
+        ]
+    )
+    manifest = Bundle.read(tmp_path / "bundle").manifest
+    (first,) = (run for run in manifest.first_runs[0] if run.program == "sample_first")
+    (later,) = (run for run in manifest.runs if run.program == "sample")
+    weights = [name for name in first.inputs if name.startswith("sample_first.")]
+    assert weights and [name for name in later.inputs if name.startswith("sample_first.")] == weights
+    assert all(".routed." in name for name in weights) == tensorrt
+    assert not any(name.startswith("sample.") for name in later.inputs)

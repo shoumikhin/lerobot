@@ -26,7 +26,8 @@ One chunk runs as these programs, which pass their values to each other by name:
 
     encode                        the kept frames and states -> the anchor latent, the clean latents, the proprio
     start                         the noise -> the starting video latents and actions of both chunks
-    sample                        the Euler steps but the last update: the latents, actions, last velocities
+    sample                        the Euler steps but the last update: the played chunk's latents, actions and
+                                  last velocities
     actions                       the last update, and the actions in robot units
 
 `sample` runs the Euler steps in one program, up to the last update, which `actions` takes. Each step runs the
@@ -36,16 +37,17 @@ combines. The last step's video moves no action, so it runs no decoder, and only
 velocities it combines: without guidance of the actions, only the task's text.
 
 The first chunk after a reset has no executed chunk: the policy denoises a window of one chunk. That chunk is
-the first chunk of the two-chunk window, which reads neither the clean latents nor the second chunk, so every
-chunk runs the same programs. After a reset the bundle fills the kept frames with the first one, so `encode`
-reads the current frame as the anchor frame, as the policy does. Only `actions_first` differs: it plays the
-first chunk's 21 actions, where `actions` plays the second chunk's 24 (`first_runs`).
+the first chunk of the two-chunk window, which reads neither the clean latents nor the second chunk. After a
+reset the bundle fills the kept frames with the first one, so `encode` reads the current frame as the anchor
+frame, as the policy does. The first chunk runs `sample_first` and `actions_first`, which play the first chunk
+of the window, and `actions_first` its 21 actions, where `actions` plays the second chunk's 24 (`first_runs`).
 
-The policy returns one chunk of the window, and nothing that reaches its actions reads the video of the other
-noised chunk: a noised chunk attends only the global tokens, the clean chunks before it and itself, in both
-towers and in the action expert. So `sample` decodes and steps only the video of the chunk the robot plays, at
-its rotary positions in the window, and the other chunk keeps its noise. The first chunk's run plays the first
-chunk of the window and every later run the second, with the constants of that chunk.
+The policy returns one chunk of the window, and nothing that reaches its actions reads the other noised chunk:
+a noised chunk attends only the global tokens, the clean chunks before it and itself, in both towers and in the
+action expert, and no other token attends it. So `sample` runs the towers and the expert on the chunk the robot
+plays alone, at its rotary positions in the window, and steps only that chunk's latents and actions. With
+`--weights_as_inputs`, `sample_first` and `sample` share their weights; on CUDA they always share the expert banks,
+nearly all of them.
 """
 
 from __future__ import annotations
@@ -109,7 +111,7 @@ VIDEO, ACTIONS = "video_sample", "action_sample"
 FIRST_CHUNK, LATER_CHUNK = 0, WINDOW_CHUNKS - 1
 
 # The parts that hold the towers' mixture-of-experts layers.
-MOE_PARTS = ("sample",)
+MOE_PARTS = ("sample_first", "sample")
 # The Torch-TensorRT setting that runs the grouped matrix multiplies of those layers inside TensorRT.
 GROUPED_MM_KERNEL = "grouped_mm_kernel"
 # The module that registers the TensorRT plugin of their top-k sum.
@@ -333,34 +335,23 @@ class _Start(nn.Module):
         return video.view(self.video_shape), actions.view(self.action_shape)
 
 
-def _pick(window: Tensor, played: Tensor, dim: int) -> Tensor:
-    """The chunk of `window` along `dim` that `played` picks: one at that chunk's index, zero at the others.
-
-    One times a value is that value, and zero times one is zero, so the pick is exact.
-    """
-    chunks = window.chunk(played.numel(), dim=dim)
-    picked = played[0].to(window.dtype) * chunks[0]
-    for weight, chunk in zip(played[1:], chunks[1:], strict=True):
-        picked = picked + weight.to(window.dtype) * chunk
-    return picked
-
-
 def _guided(velocities: list[Tensor], scale: float) -> Tensor:
     """The guided velocity of the guided pass and, if any, the unguided one, as the sampler combines them."""
     return velocities[0] if len(velocities) == 1 else guidance_combine(velocities[0], velocities[1], scale)
 
 
 class _Sample(nn.Module):
-    """The window's latents, actions and proprio, the chunk the robot plays and its decoder rotary table, and the
-    time grid in; the latents and the actions before the last Euler step, and the action velocity of each pass the
-    last step combines, out. With one step, which runs no decoder, there is no played chunk or table.
+    """The window's latents, actions and proprio, the clean latents unless the robot plays the first chunk, the
+    decoder rotary table of the chunk it plays, and the time grid in; that chunk's latents and actions before the
+    last Euler step, and the action velocity of each pass the last step combines, out. With one step, which runs no
+    decoder, there is no table.
 
-    It runs `PraxisModel.sample_window_joint` up to its last update: on each step the encoder tower for the task's
-    text and, with guidance, for the blank caption, and the action expert on the taps of each pass whose actions
-    the step combines; on every step but the last, the decoder tower for each pass whose video the step combines,
-    and the Euler step. Without guidance of the actions, the sampler takes the guided pass's action velocity as it
-    is, so the blank caption's pass runs no expert. The last step runs only the passes whose action velocities it
-    combines. The texts are fixed with the task, so the program holds them.
+    It runs `PraxisModel.sample_window_joint` for the played chunk up to its last update: on each step the encoder
+    tower for the task's text and, with guidance, for the blank caption, and the action expert on the taps of each
+    pass whose actions the step combines; on every step but the last, the decoder tower for each pass whose video
+    the step combines, and the Euler step. Without guidance of the actions, the sampler takes the guided pass's
+    action velocity as it is, so the blank caption's pass runs no expert. The last step runs only the passes whose
+    action velocities it combines. The texts are fixed with the task, so the program holds them.
 
     The passes of a step run the encoder tower together (`EncoderTower.forward_chunk_causal_pair`), so each of its
     mixture-of-experts blocks reads its routed experts' weights once for both captions, and the decoder tower as one
@@ -369,9 +360,14 @@ class _Sample(nn.Module):
     The latents the last step reads move no action after it, but they are the only output the decoder tower
     reaches directly, so the check of the program on its own (`ProgramCheck`) sees that tower through them.
 
-    The decoder tower runs on the played chunk alone: a noised chunk attends only the registers and itself there,
-    so with the rotary table of its positions in the window (`DecoderTower.rope_table`) it gets its velocity of
-    the whole window. Only that chunk's latents move; the other chunk keeps its noise.
+    The towers and the expert run on the played chunk alone, at its positions in the window, with the clean
+    chunks before it (`first_chunk` of `EncoderTower.forward_chunk_causal_pair` and of `run_expert_on_taps_k`, and
+    the decoder's rotary table of the chunk, `DecoderTower.rope_table`): no other token attends a noised chunk, so
+    each gets its velocities of the whole window up to rounding, since attention sums over fewer keys.
+
+    Args:
+        chunk (`int`):
+            The window's chunk the robot plays: the first after a reset, the second after that.
     """
 
     def __init__(
@@ -383,6 +379,7 @@ class _Sample(nn.Module):
         video_scale: float,
         action_passes: int,
         action_scale: float,
+        chunk: int,
     ):
         super().__init__()
         self.encoder = model.backbone.encoder
@@ -392,26 +389,31 @@ class _Sample(nn.Module):
         self.steps = steps
         self.video_passes, self.video_scale = video_passes, video_scale
         self.action_passes, self.action_scale = action_passes, action_scale
+        self.chunk = chunk
         self.register_buffer("text", texts[0])
         self.register_buffer("text_uncond", texts[1] if len(texts) > 1 else None)
 
     def forward(
-        self, anchor: Tensor, clean: Tensor, video: Tensor, actions: Tensor, proprio: Tensor, *inputs: Tensor
+        self, anchor: Tensor, video: Tensor, actions: Tensor, proprio: Tensor, *inputs: Tensor
     ) -> tuple[Tensor, ...]:
-        played, rope, *grid = inputs if self.steps > 1 else (None, None, *inputs)
+        clean, inputs = (inputs[0], inputs[1:]) if self.chunk else (None, inputs)
+        rope, *grid = inputs if self.steps > 1 else (None, *inputs)
         times, step_sizes = grid[: self.steps], grid[self.steps :]
         dtype = self.encoder.registers.dtype
-        chunks = proprio.shape[1]
-        anchor, clean = anchor.to(dtype), clean.to(dtype)
+        frames = video.shape[2] // WINDOW_CHUNKS
+        video = video.narrow(2, self.chunk * frames, frames)
+        actions = actions.narrow(0, self.chunk * frames, frames)
+        proprio = proprio.narrow(1, self.chunk, 1)
+        anchor, clean = anchor.to(dtype), None if clean is None else clean.to(dtype)
         texts = [self.text] if self.text_uncond is None else [self.text, self.text_uncond]
         contexts = [praxis_layers.ContextCache() for _ in texts]
         for i, time in enumerate(times):
             last = i == self.steps - 1
-            noised, timesteps = video.to(dtype), time.to(dtype).expand(1, chunks)
+            noised, timesteps = video.to(dtype), time.to(dtype).expand(1, 1)
             conds, action_velocities = [], []
             n = self.action_passes if last else len(texts)
             encoded = self.encoder.forward_chunk_causal_pair(
-                texts[:n], anchor, clean, noised, timesteps, contexts=contexts[:n]
+                texts[:n], anchor, clean, noised, timesteps, contexts=contexts[:n], first_chunk=self.chunk
             )
             for p, (cond, taps) in enumerate(encoded):
                 if not last:
@@ -426,27 +428,25 @@ class _Sample(nn.Module):
                     global_spans=taps.global_spans,
                     noised_span=taps.noised_span,
                     clean_span=taps.clean_span,
-                    n_chunks=chunks,
+                    n_chunks=1,
                     frames_per_chunk=taps.frames_per_chunk,
                     tokens_per_frame=taps.tokens_per_frame,
                     noised_actions=actions[None],
-                    action_t_per_chunk=time.expand(1, chunks),
+                    action_t_per_chunk=time.expand(1, 1),
                     proprio_per_chunk=proprio,
+                    first_chunk=self.chunk,
                 )
                 action_velocities.append(velocity.float()[0])
             if last:
                 break
-            assert played is not None
-            chunk = _pick(noised, played, dim=2)
-            passes = torch.cat([_pick(cond, played, dim=1) for cond in conds[: self.video_passes]])
+            passes = torch.cat(conds[: self.video_passes])
             video_velocities = self.decoder.forward_chunk_causal(
-                chunk.expand(len(passes), -1, -1, -1, -1),
+                noised.expand(len(passes), -1, -1, -1, -1),
                 passes,
                 time.to(dtype).expand(len(passes), 1),
                 rope=rope,
             ).float()
-            moved = step_sizes[i] * _guided(list(video_velocities.split(1)), self.video_scale)
-            video = video + torch.cat([weight * moved for weight in played.unbind()], dim=2)
+            video = video + step_sizes[i] * _guided(list(video_velocities.split(1)), self.video_scale)
             actions = actions + step_sizes[i] * _guided(action_velocities, self.action_scale)
         return video, actions, *action_velocities
 
@@ -472,7 +472,6 @@ class _Actions(nn.Module):
         super().__init__()
         config = policy.config
         self.action_scale = policy.sampler_settings.cfg_scale
-        self.chunk = FIRST_CHUNK if first else LATER_CHUNK
         self.tokens = int(config.model_config["chunking"]["latents_per_chunk"])
         self.first = first
         self.arms = config.n_arms
@@ -488,8 +487,7 @@ class _Actions(nn.Module):
     def forward(self, actions: Tensor, *inputs: Tensor) -> Tensor:
         *velocities, step, states = inputs
         actions = actions + step * _guided(list(velocities), self.action_scale)
-        tokens = actions[self.chunk * self.tokens : (self.chunk + 1) * self.tokens]
-        rows = tokens.view(self.tokens, FRAMES_PER_TOKEN, -1)[..., : self.width].flatten(0, 1)
+        rows = actions.view(self.tokens, FRAMES_PER_TOKEN, -1)[..., : self.width].flatten(0, 1)
         if self.first:
             rows = torch.cat([rows[:1], rows[FRAMES_PER_TOKEN:]])
         clipped = torch.where(self.normalized, rows.clamp(-1, 1), rows)
@@ -506,11 +504,6 @@ class _Actions(nn.Module):
             rpy = _matrix_to_euler_xyz(rotation.double())
             arms += [xyz.double(), rpy, relative[:, grip, None].clamp(0, 1).double()]
         return torch.cat(arms, dim=-1).float()
-
-
-def _played(chunk: int) -> str:
-    """The constant that picks the window's chunk `chunk` (`_pick`)."""
-    return f"played_{chunk}"
 
 
 def _decoder_rope(chunk: int) -> str:
@@ -825,6 +818,11 @@ class PraxisExportRecipe(ActionChunkRecipe):
     def parts(self) -> Iterator[Part]:
         """The parts, after checking that they play the policy's actions as the bundle runs them."""
         tensorrt = isinstance(self.cfg.backend, ExecuTorchTensorRTConfig)
+        # The sample programs share the expert banks, nearly all the weights, as inputs: built in, each
+        # program would hold its own copy. TensorRT takes only the banks, since it runs the other matrix
+        # multiplies faster with their weights built in. The CUDA backend does too, unless --weights_as_inputs
+        # makes every weight an input.
+        bank_inputs = tensorrt or (self.cfg.backend.device == "cuda" and not self.cfg.weights_as_inputs)
         grouped_mm_kernel = tensorrt and torch_tensorrt_has_setting(GROUPED_MM_KERNEL)
         bfloat16 = self.policy.model.dtype == torch.bfloat16
         if self.cfg.quantize in ("fp8", "nvfp4") and tensorrt and not bfloat16:
@@ -885,7 +883,7 @@ class PraxisExportRecipe(ActionChunkRecipe):
                 check = None
                 # The other parts compute in float32 and float64, or under an autocast of their own like the
                 # autoencoder of `encode`, so no rerun measures how a compiler may round them otherwise.
-                if checked and name == "sample":
+                if checked and name in MOE_PARTS:
                     # No float32 rerun: beside the policy, `sample` in float32 needs the float32 copies of its
                     # towers, 38 GB more for the encoder and the action expert and 16 GB for the decoder, more
                     # than an 80 GB GPU has. On the DROID checkpoint, other kernels and matmul settings moved its
@@ -907,6 +905,16 @@ class PraxisExportRecipe(ActionChunkRecipe):
                 operators = tuple(module for module, plugin in plugins if plugin and name in MOE_PARTS)
                 if self._autoencoder_kernels() and name == "encode":
                     operators = (*operators, AUTOENCODER_KERNELS_MODULE)
+                weight_modules = None
+                if bank_inputs and name in MOE_PARTS:
+                    weight_modules = tuple(
+                        path
+                        for path, layer in module.named_modules()
+                        if isinstance(layer, praxis_layers.RoutedExperts)
+                    )
+                elif tensorrt and name == "encode":
+                    # TensorRT pads the autoencoder's convolution filters again on each call when they are inputs.
+                    weight_modules = ()
                 yield Part(
                     name,
                     module,
@@ -916,6 +924,7 @@ class PraxisExportRecipe(ActionChunkRecipe):
                     check,
                     options,
                     operators,
+                    weight_modules,
                 )
 
     def _top_k_sum(self) -> praxis_layers.TopKSum | None:
@@ -1033,7 +1042,9 @@ class PraxisExportRecipe(ActionChunkRecipe):
         modules: dict[str, nn.Module] = {
             "encode": _Encode(policy, self._executed),
             "start": _Start(self._video_shape, self._action_shape),
-            "sample": _Sample(
+        }
+        for name, chunk in (("sample_first", FIRST_CHUNK), ("sample", LATER_CHUNK)):
+            modules[name] = _Sample(
                 policy.model,
                 self._texts,
                 settings.num_steps,
@@ -1041,8 +1052,8 @@ class PraxisExportRecipe(ActionChunkRecipe):
                 settings.cfg_video_scale,
                 action_passes,
                 settings.cfg_scale,
-            ),
-        }
+                chunk,
+            )
         modules["actions_first"] = _Actions(policy, first=True)
         modules["actions"] = _Actions(policy, first=False)
         # The policy's modules are there already; this moves the tables the parts made.
@@ -1050,7 +1061,7 @@ class PraxisExportRecipe(ActionChunkRecipe):
 
     def _constants(self) -> dict[str, np.ndarray]:
         """The time of each step and its Euler step, on the sampler's float64 grid, as float32, and for each chunk
-        the robot plays, what picks it and the decoder's rotary table of its positions."""
+        the robot plays, the decoder's rotary table of its positions."""
         settings = self.policy.sampler_settings
         times = window_time_grid(settings.num_steps, settings.t_shift)
         constants = {}
@@ -1061,7 +1072,6 @@ class PraxisExportRecipe(ActionChunkRecipe):
             decoder = self.policy.model.backbone.decoder
             latent_hw = self._video_shape[3], self._video_shape[4]
             for chunk in (FIRST_CHUNK, LATER_CHUNK):
-                constants[_played(chunk)] = np.eye(WINDOW_CHUNKS, dtype=np.float32)[chunk]
                 # On the export's device, where the policy computes the table of the whole window.
                 table = decoder.rope_table(self._latents, latent_hw, chunk * self._latents, self._device)
                 constants[_decoder_rope(chunk)] = table.cpu().numpy()
@@ -1079,14 +1089,16 @@ class PraxisExportRecipe(ActionChunkRecipe):
         last = settings.num_steps - 1
         grid = [f"time_{i}" for i in range(settings.num_steps)] + [f"step_{i}" for i in range(last)]
         if last:
-            grid = [_played(played), _decoder_rope(played), *grid]
+            grid = [_decoder_rope(played), *grid]
+        clean = [CLEAN] if played != FIRST_CHUNK else []
+        sample = "sample_first" if played == FIRST_CHUNK else "sample"
         runs = [
             ProgramRun("encode", "encode", [*self._cameras, self._state], [ANCHOR, CLEAN, PROPRIO]),
             ProgramRun("start", "start", [NOISE], [VIDEO, ACTIONS]),
             ProgramRun(
-                "sample",
-                "sample",
-                [ANCHOR, CLEAN, VIDEO, ACTIONS, PROPRIO, *grid],
+                sample,
+                sample,
+                [ANCHOR, VIDEO, ACTIONS, PROPRIO, *clean, *grid],
                 [VIDEO, ACTIONS, *action_velocities],
             ),
         ]
