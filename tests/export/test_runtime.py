@@ -14,6 +14,7 @@
 
 """How a bundle finds its runtime, and in which order it gets the runtime ready."""
 
+import importlib.machinery
 import json
 import subprocess
 import sys
@@ -23,9 +24,10 @@ from types import SimpleNamespace
 import pytest
 
 from lerobot.bundle import executorch, runtime as bundle_runtime
-from lerobot.bundle.manifest import MANIFEST
+from lerobot.bundle.engine import BundleEngine
+from lerobot.bundle.manifest import MANIFEST, Bundle
 from lerobot.bundle.runtime import RUNTIMES, Runtime, prepare_runtime, register_runtime
-from tests.export.numpy_bundle import make_numpy_bundle
+from tests.export.numpy_bundle import ScaleProgram, make_numpy_bundle
 
 
 @pytest.fixture
@@ -103,6 +105,24 @@ def test_the_bundle_folder_is_off_the_search_path_until_the_runtime_is_ready(eve
         prepare_runtime("fake", ["delegate"], folder=tmp_path)
     assert events == [before[1:]]
     assert sys.path == before
+
+
+def test_the_programs_load_with_the_bundle_folder_off_the_search_path(monkeypatch, tmp_path):
+    """A runtime may import a module as a program loads."""
+    bundle = make_numpy_bundle(tmp_path / "bundle")
+    (bundle / "torch.py").write_text("")
+    manifest = json.loads((bundle / MANIFEST).read_text())
+    (bundle / MANIFEST).write_text(json.dumps({**manifest, "runtime": "fake", "runtime_imports": []}))
+    found = []
+
+    def load(path, data):
+        found.append(importlib.machinery.PathFinder.find_spec("torch").origin)
+        return ScaleProgram(path, data)
+
+    monkeypatch.setitem(RUNTIMES, "fake", Runtime(load))
+    monkeypatch.setattr(sys, "path", [str(bundle), *sys.path])
+    BundleEngine(Bundle.read(bundle))
+    assert found and not Path(found[0]).is_relative_to(bundle)
 
 
 def test_a_runtime_package_the_bundle_ships_does_not_load(tmp_path):
