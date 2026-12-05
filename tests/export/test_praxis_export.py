@@ -64,9 +64,11 @@ def test_export_refuses_what_it_does_not_run(monkeypatch, config, message):
         PraxisExportRecipe.load(SimpleNamespace(policy=config))
 
 
-def use_fake_torch_tensorrt(monkeypatch, *settings, kernels=("triton_op",)):
-    """Replace Torch-TensorRT by a release whose compiler has only the settings `settings`, and whose
-    `torch_tensorrt.kernels` has only the functions `kernels`."""
+def use_fake_torch_tensorrt(
+    monkeypatch, *settings, kernels=("triton_op",), converters=(torch.ops.aten.sort.stable,)
+):
+    """Replace Torch-TensorRT by a release whose compiler has only the settings `settings` and the converters of
+    `converters`, and whose `torch_tensorrt.kernels` has only the functions `kernels`."""
     module = types.ModuleType("torch_tensorrt")
     module.__version__ = "2.15.0"
     module.kernels = SimpleNamespace(**{name: lambda *args, **kwargs: None for name in kernels})
@@ -74,9 +76,12 @@ def use_fake_torch_tensorrt(monkeypatch, *settings, kernels=("triton_op",)):
     dynamo.CompilationSettings = dataclasses.make_dataclass(
         "CompilationSettings", [(s, bool) for s in settings]
     )
+    dynamo.conversion = types.ModuleType("torch_tensorrt.dynamo.conversion")
+    dynamo.conversion.DYNAMO_CONVERTERS = set(converters)
     module.dynamo = dynamo
     monkeypatch.setitem(sys.modules, "torch_tensorrt", module)
     monkeypatch.setitem(sys.modules, "torch_tensorrt.dynamo", dynamo)
+    monkeypatch.setitem(sys.modules, "torch_tensorrt.dynamo.conversion", dynamo.conversion)
 
 
 class LoadedPolicyError(Exception):
@@ -86,24 +91,13 @@ class LoadedPolicyError(Exception):
 @pytest.mark.parametrize(
     ("backend", "settings", "refusal"),
     [
-        (
-            ExecuTorchTensorRTConfig(),
-            ["workspace_size"],
-            (
-                ValueError,
-                r"Torch-TensorRT 2\.15\.0 has no grouped_mm_kernel .*TensorRT#5021, in Torch-TensorRT 2\.15\.1",
-            ),
-        ),
         (ExecuTorchTensorRTConfig(), None, (ImportError, r"pip install .*torch_tensorrt\[executorch\]")),
-        (ExecuTorchTensorRTConfig(), ["workspace_size", "grouped_mm_kernel"], None),
         (ExecuTorchCUDAConfig(), ["workspace_size"], None),
     ],
-    ids=["tensorrt_without_the_setting", "no_tensorrt", "tensorrt_with_the_setting", "cuda"],
+    ids=["no_tensorrt", "cuda"],
 )
-def test_export_refuses_a_torch_tensorrt_that_leaves_the_experts_to_pytorch(
-    monkeypatch, backend, settings, refusal
-):
-    """Torch-TensorRT ignores a setting it does not have, so the recipe asks before any weight loads."""
+def test_export_asks_for_torch_tensorrt_before_any_weight_loads(monkeypatch, backend, settings, refusal):
+    """Only a missing Torch-TensorRT stops it; an older one exports, slower."""
     if settings is None:
         monkeypatch.setitem(sys.modules, "torch_tensorrt", None)
     else:
@@ -117,6 +111,39 @@ def test_export_refuses_a_torch_tensorrt_that_leaves_the_experts_to_pytorch(
     error, match = refusal or (LoadedPolicyError, None)
     with pytest.raises(error, match=match):
         PraxisExportRecipe.load(cfg)
+
+
+@pytest.mark.parametrize(
+    ("settings", "converters", "quantize", "said"),
+    [
+        (("grouped_mm_kernel",), (torch.ops.aten.sort.stable,), None, None),
+        ((), (torch.ops.aten.sort.stable,), None, "#5021"),
+        ((), (torch.ops.aten.sort.stable,), "fp8", None),
+        (("grouped_mm_kernel",), (), "fp8", "#5020"),
+        ((), (), None, "#5020 and #5021"),
+    ],
+    ids=["both", "no_grouped_mm_kernel", "no_grouped_mm_kernel_in_float8", "no_stable_sort", "neither"],
+)
+def test_export_says_when_its_torch_tensorrt_splits_the_mixture_of_experts_layers(
+    monkeypatch, caplog, settings, converters, quantize, said
+):
+    """Torch-TensorRT 2.15.0 converts no stable sort and has no grouped_mm_kernel; the float8 experts need only
+    the sort, since they run in plugins."""
+    use_fake_torch_tensorrt(monkeypatch, "workspace_size", *settings, converters=converters)
+
+    def load_policy(cfg):
+        raise LoadedPolicyError
+
+    monkeypatch.setattr(export_recipe, "load_policy", load_policy)
+    cfg = SimpleNamespace(
+        policy=tiny_lerobot_config(dtype=None), backend=ExecuTorchTensorRTConfig(), quantize=quantize
+    )
+    with caplog.at_level("WARNING", logger=export_praxis.__name__), pytest.raises(LoadedPolicyError):
+        PraxisExportRecipe.load(cfg)
+    if said is None:
+        assert "lacks" not in caplog.text
+    else:
+        assert f"lacks pytorch/TensorRT{said} (not merged yet)" in caplog.text
 
 
 @pytest.mark.parametrize("kernels", [("triton_op",), ()], ids=["with_triton_op", "without_triton_op"])
@@ -152,7 +179,8 @@ def test_the_compile_options_of_sample_reach_only_its_program(tmp_path, monkeypa
 
     monkeypatch.setattr(TorchTestBackend, "compile", compile_and_record)
     monkeypatch.setattr(export_praxis, "ExecuTorchTensorRTConfig", TorchTestBackend)
-    monkeypatch.setattr(export_praxis, "_check_torch_tensorrt", lambda backend: None)
+    monkeypatch.setattr(export_praxis, "_check_torch_tensorrt", lambda cfg: None)
+    monkeypatch.setattr(export_praxis, "torch_tensorrt_has_setting", lambda name: True)
     monkeypatch.setattr(lerobot_export, "_run_step", run_step_in_this_process)
     monkeypatch.setattr(worker, "set_log_level", lambda level: None)
     export(
@@ -375,12 +403,16 @@ def test_sample_is_checked_on_its_own_in_bfloat16(tmp_path, monkeypatch, dtype):
 
 
 @pytest.mark.parametrize(
-    "backend", [ExecuTorchTensorRTConfig(), ExecuTorchCUDAConfig()], ids=["tensorrt", "cuda"]
+    ("backend", "has_setting"),
+    [(ExecuTorchTensorRTConfig(), True), (ExecuTorchTensorRTConfig(), False), (ExecuTorchCUDAConfig(), True)],
+    ids=["tensorrt", "tensorrt_without_the_setting", "cuda"],
 )
 def test_the_parts_with_mixture_of_experts_layers_ask_for_tensorrts_grouped_matrix_multiply(
-    tmp_path, monkeypatch, backend
+    tmp_path, monkeypatch, backend, has_setting
 ):
-    """Only with TensorRT, since only `executorch_tensorrt` reads compile options."""
+    """Only with a TensorRT that has the setting, since only `executorch_tensorrt` reads compile options, and the
+    compile step refuses a setting that Torch-TensorRT does not have."""
+    monkeypatch.setattr(export_praxis, "torch_tensorrt_has_setting", lambda name: has_setting)
     recipe = make_recipe(tmp_path / "checkpoint", monkeypatch)
     recipe.cfg.backend = backend
     parts = list(recipe.parts())
@@ -390,9 +422,9 @@ def test_the_parts_with_mixture_of_experts_layers_ask_for_tensorrts_grouped_matr
         if any(isinstance(module, praxis_layers.MoEFeedForward) for module in part.module.modules())
     }
     assert moe == {"sample"}
-    tensorrt = isinstance(backend, ExecuTorchTensorRTConfig)
+    asks = isinstance(backend, ExecuTorchTensorRTConfig) and has_setting
     assert {part.name: part.compile_options for part in parts} == {
-        part.name: {"grouped_mm_kernel": True} if tensorrt and part.name in moe else {} for part in parts
+        part.name: {"grouped_mm_kernel": True} if asks and part.name in moe else {} for part in parts
     }
 
 
@@ -659,7 +691,7 @@ def test_quantized_experts_in_tensorrt_need_a_bfloat16_policy(monkeypatch, quant
 def test_quantized_experts_in_tensorrt_take_the_checkpoint_dtype_when_none_is_set(monkeypatch):
     """dtype None keeps the checkpoint's own, so the recipe goes on to load it."""
     _refuse_loading(monkeypatch)
-    monkeypatch.setattr(export_praxis, "_check_torch_tensorrt", lambda backend: None)
+    monkeypatch.setattr(export_praxis, "_check_torch_tensorrt", lambda cfg: None)
     cfg = SimpleNamespace(
         policy=tiny_lerobot_config(dtype=None), backend=ExecuTorchTensorRTConfig(), quantize="fp8"
     )

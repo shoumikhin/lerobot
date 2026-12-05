@@ -537,24 +537,33 @@ def _check_config(config: PraxisConfig) -> None:
         )
 
 
-def _check_torch_tensorrt(backend: ExecuTorchTensorRTConfig) -> None:
-    """Refuse a Torch-TensorRT that cannot run the mixture-of-experts layers in TensorRT, or none at all.
+def _check_torch_tensorrt(cfg: ExportConfig) -> None:
+    """Refuse an environment without Torch-TensorRT, and say what runs slower with an older one.
 
-    Such a Torch-TensorRT ignores `grouped_mm_kernel` without a word and leaves each such layer to PyTorch. Warn if
-    it has no `torch_tensorrt.kernels.triton_op`: the export then cannot make the plugins of their top-k sum
-    (`export_top_k_sum`) and row gather (`export_take_rows`), nor those of the autoencoder's norm steps and
+    Warn if it converts no stable sort (pytorch/TensorRT#5020), or, for a policy that is not quantized, has no
+    `grouped_mm_kernel` setting (pytorch/TensorRT#5021): every mixture-of-experts layer then splits its program. The
+    float8 and NVFP4 experts run in plugins, not as grouped matrix multiplies. Warn if it has no
+    `torch_tensorrt.kernels.triton_op`: the export then cannot make the plugins of the mixture-of-experts layers'
+    top-k sum (`export_top_k_sum`) and row gather (`export_take_rows`), nor those of the autoencoder's norm steps and
     patch averages (`export_autoencoder_kernels`), and keeps all of them in PyTorch, which is slower (TensorRT fuses
     the sum with the next block's norm into a slower kernel, and runs each norm step as several kernels).
     """
     try:
         import torch_tensorrt
     except ImportError as error:
-        raise backend.install_error(error) from error
-    if not torch_tensorrt_has_setting(GROUPED_MM_KERNEL):
-        raise ValueError(
-            f"Torch-TensorRT {torch_tensorrt.__version__} has no {GROUPED_MM_KERNEL} setting, which Praxis-1 needs "
-            "to run its mixture-of-experts layers inside TensorRT (pytorch/TensorRT#5021, in Torch-TensorRT "
-            "2.15.1)."
+        raise cfg.backend.install_error(error) from error
+    from torch_tensorrt.dynamo.conversion import DYNAMO_CONVERTERS
+
+    sort = torch.ops.aten.sort.stable in DYNAMO_CONVERTERS
+    grouped_mm = cfg.quantize is not None or torch_tensorrt_has_setting(GROUPED_MM_KERNEL)
+    missing = [pr for pr, has in (("#5020", sort), ("#5021", grouped_mm)) if not has]
+    if missing:
+        logger.warning(
+            "Torch-TensorRT %s lacks pytorch/TensorRT%s (not merged yet), so every mixture-of-experts layer of "
+            "Praxis-1 splits its program into TensorRT engines with ExecuTorch CUDA backend programs between them, "
+            "which is much slower.",
+            torch_tensorrt.__version__,
+            " and ".join(missing),
         )
     if getattr(getattr(torch_tensorrt, "kernels", None), "triton_op", None) is None:
         logger.warning(
@@ -667,7 +676,7 @@ class PraxisExportRecipe(ActionChunkRecipe):
                 f"Praxis-1's --quantize={cfg.quantize} with TensorRT needs a bfloat16 policy, not {dtype}."
             )
         if isinstance(cfg.backend, ExecuTorchTensorRTConfig):
-            _check_torch_tensorrt(cfg.backend)
+            _check_torch_tensorrt(cfg)
         tensorrt = isinstance(cfg.backend, ExecuTorchTensorRTConfig)
         hopper = (
             cfg.backend.device == "cuda"
@@ -814,6 +823,7 @@ class PraxisExportRecipe(ActionChunkRecipe):
     def parts(self) -> Iterator[Part]:
         """The parts, after checking that they play the policy's actions as the bundle runs them."""
         tensorrt = isinstance(self.cfg.backend, ExecuTorchTensorRTConfig)
+        grouped_mm_kernel = tensorrt and torch_tensorrt_has_setting(GROUPED_MM_KERNEL)
         bfloat16 = self.policy.model.dtype == torch.bfloat16
         if self.cfg.quantize in ("fp8", "nvfp4") and tensorrt and not bfloat16:
             # `load` lets a policy that keeps its checkpoint's dtype through, so that dtype is checked here.
@@ -882,7 +892,7 @@ class PraxisExportRecipe(ActionChunkRecipe):
                     check = ProgramCheck.measure(module, examples[name], with_float32=False)
                 # Torch-TensorRT runs the grouped matrix multiplies of mixture-of-experts layers only with this
                 # setting. Without it each such layer stays in PyTorch and splits the program around it.
-                options = {GROUPED_MM_KERNEL: True} if tensorrt and name in MOE_PARTS else {}
+                options = {GROUPED_MM_KERNEL: True} if grouped_mm_kernel and name in MOE_PARTS else {}
                 plugins = (
                     (TOP_K_SUM_MODULE, self._top_k_sum()),
                     (TAKE_ROWS_MODULE, self._take_rows()),
