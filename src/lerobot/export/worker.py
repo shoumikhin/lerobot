@@ -154,7 +154,8 @@ def _trace(cfg: ExportConfig, request: dict[str, Any]) -> dict[str, Any]:
         weight_names: dict[tuple[int, torch.dtype, int], tuple[Tensor, str]] = {}
         weight_inputs: dict[str, list[str]] = {}
         weight_dtypes: dict[str, list[list[str]]] = {}
-        if cfg.weights_as_inputs and cfg.quantize is not None and cfg.quantize not in recipe.quantizations:
+        backend_quantizes = cfg.quantize is not None and cfg.quantize not in recipe.quantizations
+        if cfg.weights_as_inputs and backend_quantizes:
             raise ValueError(
                 f"--weights_as_inputs cannot be combined with --quantize={cfg.quantize} for the "
                 f"{cast(PreTrainedConfig, cfg.policy).type} policy: the backend quantizes a part into modules that "
@@ -162,8 +163,14 @@ def _trace(cfg: ExportConfig, request: dict[str, Any]) -> dict[str, Any]:
             )
         for part in recipe.parts():
             logger.info("Tracing %s", part.name)
-            if cfg.weights_as_inputs:
+            if cfg.weights_as_inputs or part.input_weight_modules is not None:
                 part, part_weights = _weights_as_inputs(part, cfg.backend.device, weight_names)
+                if part_weights and backend_quantizes:
+                    raise ValueError(
+                        f"The part {part.name} takes weights as inputs, as its recipe chooses, which cannot be "
+                        f"combined with --quantize={cfg.quantize} for the {cast(PreTrainedConfig, cfg.policy).type} "
+                        "policy: the backend quantizes a part into modules that keep their weights to themselves."
+                    )
                 weights.update(part_weights)
                 weight_inputs[part.name] = list(part_weights)
                 first = len(part.example_inputs) - len(part_weights)
@@ -268,17 +275,48 @@ def _trace(cfg: ExportConfig, request: dict[str, Any]) -> dict[str, Any]:
 
 
 class _WeightsAsInputs(nn.Module):
-    """`module` taking its parameters as its last inputs, in the order of `names`, so its program holds none."""
+    """`module` taking the weights `names` as its last inputs, in that order, so its program holds only the others."""
 
     def __init__(self, module: nn.Module, names: list[str]):
         super().__init__()
-        # In a tuple, which a module does not register, so torch.export does not also lift its parameters.
+        # In a tuple, which a module does not register, so torch.export does not also lift the weights it takes.
         self.wrapped, self.names = (module,), names
+        persistent = module.state_dict(keep_vars=True).keys()
+        tensors = dict(module.named_parameters(remove_duplicate=False))
+        # A non-persistent buffer stays the module's own, so the program leaves out one that forward never reads.
+        tensors.update(
+            (name, buffer)
+            for name, buffer in module.named_buffers(remove_duplicate=False)
+            if name in persistent
+        )
+        inputs = {id(tensors[name]): index for index, name in enumerate(names)}
+        # Every weight reaches functional_call, the others from here, so torch.export lifts each once: read from the
+        # hidden module, they would be constants, one for every read. Each attribute goes under one name only:
+        # functional_call restores one it set twice, through a module held under two names, to the traced value.
+        buffers: dict[int, str] = {}
+        attributes: set[tuple[int, str]] = set()
+        self.sources: dict[str, int | str] = {}
+        for name, tensor in tensors.items():
+            owner, _, attribute = name.rpartition(".")
+            key = (id(module.get_submodule(owner)), attribute)
+            if key in attributes:
+                continue
+            attributes.add(key)
+            if id(tensor) in inputs:
+                self.sources[name] = inputs[id(tensor)]
+                continue
+            if id(tensor) not in buffers:
+                buffers[id(tensor)] = f"kept_{len(buffers)}"
+                self.register_buffer(buffers[id(tensor)], tensor)
+            self.sources[name] = buffers[id(tensor)]
 
     def forward(self, *inputs: Tensor) -> Any:
         count = len(inputs) - len(self.names)
-        weights = dict(zip(self.names, inputs[count:], strict=True))
-        return torch.func.functional_call(self.wrapped[0], weights, inputs[:count])
+        weights = {
+            name: inputs[count + source] if isinstance(source, int) else self.get_buffer(source)
+            for name, source in self.sources.items()
+        }
+        return torch.func.functional_call(self.wrapped[0], weights, inputs[:count], tie_weights=False)
 
 
 def _weights_as_inputs(
@@ -286,21 +324,38 @@ def _weights_as_inputs(
 ) -> tuple[Part, dict[str, Tensor]]:
     """`part` taking its weights as inputs, and their values as the bundle stores them, named as those inputs.
 
-    The weights are the parameters and the persistent buffers, such as the float8 banks and scales a recipe quantizes
-    its parameters into. Refuses weights of a dtype NumPy lacks, such as bfloat16, for a backend that runs off CUDA: a
-    bundle stores them as their bits, which only a CUDA runtime uploads in their dtype.
+    The weights are the parameters and the persistent buffers of the part's `input_weight_modules`, such as the float8
+    banks and scales a recipe quantizes its parameters into. Refuses weights of a dtype NumPy lacks, such as bfloat16,
+    for a backend that runs off CUDA: a bundle stores them as their bits, which only a CUDA runtime uploads in their
+    dtype.
 
     `names` holds the name of each weight an earlier part took, by the weight's id, dtype and memory: a weight of a
     module several parts hold keeps the first part's name, so the bundle stores and uploads it once, unless a recipe
     converted it in between.
     """
     names = {} if names is None else names
+    modules = part.input_weight_modules
+    submodules = dict(part.module.named_modules(remove_duplicate=False))
+    unknown = [module for module in modules or () if not module or module not in submodules]
+    if unknown:
+        raise ValueError(
+            f"The part {part.name} has no submodules {unknown}, which its input_weight_modules name."
+        )
     persistent = part.module.state_dict(keep_vars=True).keys()
-    parameters = {
-        name: weight
-        for name, weight in (*part.module.named_parameters(), *part.module.named_buffers())
-        if name in persistent
-    }
+    parameters: dict[str, Tensor] = {}
+    taken: set[int] = set()
+    # Every name of a tied weight or of an aliased module's weight, so that the modules chosen take it under theirs.
+    for name, weight in (
+        *part.module.named_parameters(remove_duplicate=False),
+        *part.module.named_buffers(remove_duplicate=False),
+    ):
+        if (
+            name in persistent
+            and id(weight) not in taken
+            and (modules is None or any(name.startswith(f"{module}.") for module in modules))
+        ):
+            parameters[name] = weight
+            taken.add(id(weight))
     if not parameters:
         return part, {}
     if device != "cuda" and any(weight.dtype in _BITS for weight in parameters.values()):

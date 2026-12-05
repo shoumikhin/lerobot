@@ -127,6 +127,11 @@ class Part:
         operator_modules (`tuple[str, ...]`, *optional*):
             The modules that register the custom operators `module` traces to. The compile step, in another
             process, imports them before it loads the traced program.
+        input_weight_modules (`tuple[str, ...]`, *optional*):
+            The submodules of `module`, by name, whose weights the program takes as inputs, with or without
+            `--weights_as_inputs`; `()` keeps all of them built in. A recipe sets it for weights several programs
+            share, which the bundle then holds once, and for weights its backend runs faster built in. By default
+            the program follows `--weights_as_inputs`: all its weights as inputs with it, none without.
     """
 
     name: str
@@ -137,6 +142,7 @@ class Part:
     check: ProgramCheck | None = None
     compile_options: dict[str, Any] = field(default_factory=dict)
     operator_modules: tuple[str, ...] = ()
+    input_weight_modules: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         """Refuse a reserved name, inputs without one name each, one tensor given for two, or options JSON cannot hold.
