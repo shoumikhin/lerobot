@@ -37,7 +37,7 @@ from lerobot.policies.praxis.configuration_praxis import (
     PraxisConfig,
 )
 from lerobot.policies.praxis.modeling_praxis import OBS_SCENE_SEED, PraxisPolicy
-from lerobot.policies.praxis.praxis_core import layers as praxis_layers, vae
+from lerobot.policies.praxis.praxis_core import layers as praxis_layers, model as praxis_model, vae
 from lerobot.policies.praxis.praxis_core.action_expert import (
     ActionExpert,
     build_trunk_rope_masks,
@@ -50,6 +50,7 @@ from lerobot.policies.praxis.praxis_core.checkpoint import (
     save_checkpoint,
     verify_checksums,
 )
+from lerobot.policies.praxis.praxis_core.sampler import window_time_grid
 from lerobot.policies.praxis.processor_praxis import droid7_to_pose8, pose8_to_droid7, pose12_grip_to_droid7
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.rotation import Rotation
@@ -172,6 +173,8 @@ def test_config_rejects_bad_values() -> None:
         tiny_lerobot_config(n_action_steps=25)
     with pytest.raises(ValueError, match="max_context_chunks"):
         tiny_lerobot_config(max_context_chunks=4)
+    with pytest.raises(ValueError, match="action_steps"):
+        tiny_lerobot_config(num_steps=3, action_steps=2)
     config = tiny_lerobot_config()
     config.input_features.pop("observation.images.wrist")
     with pytest.raises(ValueError, match="camera inputs"):
@@ -1207,6 +1210,84 @@ def test_a_chunk_without_the_noised_chunks_before_it_gets_its_whole_window_outpu
     for tap_alone, tap_whole in zip(alone[1], whole[1], strict=True):
         torch.testing.assert_close(tap_alone, tap_whole)
     torch.testing.assert_close(alone[2], whole[2])
+
+
+def test_with_more_action_steps_each_reads_the_taps_of_its_video_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """3 video steps and 8 action steps with a guided video: the backbone runs each step for both captions, and
+    action step j runs the expert on the task caption's taps of video step min(2, 3 j // 8), at the time of j on a
+    grid of 8 steps."""
+    model = make_tiny_policy(seed=6, dtype=torch.float32).model
+    expert = model.action_expert
+    generator = torch.Generator().manual_seed(0)
+    taps_of_call: list[object] = []
+    expert_calls: list[tuple[int, float]] = []
+    forward = model.backbone.forward_chunk_causal
+    run_expert = praxis_model.run_expert_on_taps_k
+
+    def backbone(*args, **kwargs):
+        out = forward(*args, **kwargs)
+        taps_of_call.append(out.taps.taps)
+        return out
+
+    def run_expert_counted(expert, taps, *args, **kwargs):
+        call = next(i for i, call_taps in enumerate(taps_of_call) if call_taps is taps)
+        expert_calls.append((call, float(kwargs["action_t_per_chunk"][0, 0])))
+        return run_expert(expert, taps, *args, **kwargs)
+
+    monkeypatch.setattr(model.backbone, "forward_chunk_causal", backbone)
+    monkeypatch.setattr(praxis_model, "run_expert_on_taps_k", run_expert_counted)
+    settings = praxis_model.SamplerSettings(num_steps=3, action_steps=8, cfg_video_scale=2.0, t_shift=1.0)
+    model.sample_window_joint(
+        torch.randn(1, 3, TEXT_DIM, generator=generator),
+        torch.randn(1, 1, TEXT_DIM, generator=generator),
+        torch.randn(1, 192, 1, 1, 4, generator=generator),
+        [],
+        torch.randn(1, 1, expert.embed_proprio.in_features, generator=generator),
+        seed=0,
+        settings=settings,
+    )
+    assert len(taps_of_call) == 2 * 3
+    times = window_time_grid(8, 1.0)
+    # The task caption's call of each video step comes first.
+    assert expert_calls == [(2 * min(2, 3 * j // 8), pytest.approx(times[j])) for j in range(8)]
+
+
+def test_with_more_action_steps_the_sampler_traces_each_pass() -> None:
+    """The trace names of the default sampler, with one action velocity per action step and pass, each after the
+    marker of its pass and the action clock."""
+    model = make_tiny_policy(seed=6, dtype=torch.float32).model
+    generator = torch.Generator().manual_seed(0)
+    trace: list[tuple[str, object]] = []
+    settings = praxis_model.SamplerSettings(
+        num_steps=3, action_steps=8, cfg_scale=2.0, cfg_video_scale=2.0, t_shift=1.0
+    )
+    model.sample_window_joint(
+        torch.randn(1, 3, TEXT_DIM, generator=generator),
+        torch.randn(1, 1, TEXT_DIM, generator=generator),
+        torch.randn(1, 192, 1, 1, 4, generator=generator),
+        [],
+        torch.randn(1, 1, model.action_expert.embed_proprio.in_features, generator=generator),
+        seed=0,
+        settings=settings,
+        trace=lambda name, tensor: trace.append((name, tensor.tolist())),
+    )
+    names = [name for name, _ in trace]
+    assert names.count("velocity.out.video") == 2 * 3
+    assert names.count("cfg_combine.video.out") == 3
+    assert names.count("velocity.out.action") == 2 * 8 and names.count("cfg_combine.action.out") == 8
+    times = window_time_grid(8, 1.0)
+    assert [trace[i - 2 : i] for i, name in enumerate(names) if name == "velocity.in.xt_a"] == [
+        [("pass.marker", [min(2, 3 * j // 8), kind]), ("velocity.in.t_a", pytest.approx(times[j]))]
+        for j in range(8)
+        for kind in (0, 1)
+    ]
+
+
+def test_sampler_settings_refuse_fewer_action_steps_than_steps() -> None:
+    with pytest.raises(ValueError, match="action_steps >= num_steps=4"):
+        praxis_model.SamplerSettings(num_steps=4, action_steps=3)
 
 
 def test_the_encoder_context_cache_runs_only_the_noised_tokens_after_the_first_call(

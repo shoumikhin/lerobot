@@ -283,8 +283,18 @@ def test_the_test_case_holds_three_chunks_of_actions_and_noise(tmp_path, monkeyp
         {"cfg_video_scale": 1.0},
         {"num_steps": 1},
         {"num_steps": 3},
+        {"num_steps": 2, "action_steps": 3},
+        {"num_steps": 1, "action_steps": 2, "cfg_scale": 2.0},
     ],
-    ids=["actions_guided", "only_actions_guided", "no_guidance", "one_step", "three_steps"],
+    ids=[
+        "actions_guided",
+        "only_actions_guided",
+        "no_guidance",
+        "one_step",
+        "three_steps",
+        "more_action_steps",
+        "more_guided_action_steps_than_one_step",
+    ],
 )
 def test_parts_play_the_policys_actions_with_other_sampler_settings(tmp_path, monkeypatch, settings):
     """The parts must play the policy's actions over the test case, which `parts` checks before it yields them."""

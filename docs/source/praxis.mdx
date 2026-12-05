@@ -556,7 +556,8 @@ which they take as inputs, and each keeps the other weights built in, where Tens
 ExecuTorch 1.6 the bundle imports PyTorch to copy the bfloat16 or float8 banks to the GPU; a newer
 ExecuTorch, such as a nightly, copies them itself (see [the export guide](./export#install)). Each step runs the encoder
 tower for the task and, with guidance, for the blank caption, the action expert, the decoder tower and
-the step. The last step runs no decoder: its video moves no action, as in Runway's own server. The bundle
+the step. With `--policy.action_steps` above `num_steps`, the actions take that many Euler steps, and each
+step runs the action expert once for each of its action steps. The last step runs no decoder: its video moves no action, as in Runway's own server. The bundle
 keeps the last 22 camera frames and states, so the next chunk is conditioned on the executed one, as in
 the policy.
 

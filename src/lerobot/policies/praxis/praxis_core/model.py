@@ -31,6 +31,7 @@ from lerobot.policies.praxis.praxis_core.sampler import (
     check_guidance,
     guidance_combine,
     seeded_normal,
+    video_step_of_action_step,
     window_time_grid,
 )
 
@@ -88,8 +89,16 @@ class SamplerSettings:
     ``layout`` is ``window_joint``, the sampler of the checkpoint
     (chunk-causal backbone). The window holds the ``d + 1`` chunks up to the
     served one, all noised at the same time and integrated jointly, video and
-    actions. It needs the ``euler`` solver and no expert-only sub-steps. See
+    actions. It needs the ``euler`` solver. See
     :meth:`PraxisModel.sample_window_joint`.
+
+    ``action_steps`` is the number of Euler steps of the actions, at least
+    ``num_steps`` (LeRobot addition). None takes ``num_steps``. With more
+    action steps, the actions step on their own grid
+    (``window_time_grid(action_steps, t_shift)``), and action step ``j``
+    reads the taps of video step ``video_step_of_action_step``. For a multiple
+    of ``num_steps`` that is the expert sub-stepping of ``action_substep_grid``;
+    other counts split the action steps as evenly as whole steps allow.
 
     ``cfg_scale`` and ``cfg_video_scale`` are the text guidance scales of the
     action velocity and of the video velocity. 1.0 turns guidance off. The
@@ -113,8 +122,10 @@ class SamplerSettings:
         check_guidance(self.cfg_scale, self.cfg_video_scale)
         if self.solver != "euler":
             raise ValueError("layout='window_joint' needs solver='euler'")
-        if self.action_steps not in (None, self.num_steps):
-            raise ValueError("layout='window_joint' has no expert-only sub-steps")
+        if self.action_steps is not None and self.action_steps < self.num_steps:
+            raise ValueError(
+                f"layout='window_joint' needs action_steps >= num_steps={self.num_steps}, got {self.action_steps}"
+            )
 
     @property
     def guided(self) -> bool:
@@ -214,6 +225,10 @@ class PraxisModel(nn.Module):
 
         Returns the video latent of the last chunk ``(1, 192, 6, h, w)`` and
         its normalized action tokens ``(1, 6, A)``, float32.
+
+        With more ``action_steps`` than steps, each step makes the backbone
+        calls of its video, and the action steps that read its taps each make
+        the expert calls of their actions (see ``SamplerSettings``).
         """
         if settings.layout != "window_joint":
             raise ValueError(f"layout {settings.layout!r} is not 'window_joint'")
@@ -252,15 +267,20 @@ class PraxisModel(nn.Module):
         text_u = None if text_uncond is None else text_uncond.to(dev, md)
         backbone = cast(ChunkCausalBackbone, self.backbone)
 
-        def velocity(
-            text_in: Tensor, x_v: Tensor, x_a: Tensor, t_cur: float, decode: bool
-        ) -> tuple[Tensor | None, Tensor]:
+        def backbone_call(
+            text_in: Tensor, x_v: Tensor, t_cur: float, decode: bool
+        ) -> tuple[Tensor | None, ChunkCausalTaps]:
             probe("velocity.in.xt_v", x_v)
-            probe("velocity.in.xt_a", x_a)
             probe("velocity.in.t_cur", torch.tensor(t_cur, dtype=torch.float64))
             t_trunk = torch.full((1, kk), t_cur, dtype=md, device=dev)
             out = backbone.forward_chunk_causal(text_in, anchor_m, clean, x_v.to(md), t_trunk, decode=decode)
-            taps = out.taps
+            v = None if out.velocity is None else out.velocity.float()
+            if v is not None:
+                probe("velocity.out.video", v)
+            return v, out.taps
+
+        def expert_call(taps: ChunkCausalTaps, x_a: Tensor, t_a: float) -> Tensor:
+            probe("velocity.in.xt_a", x_a)
             a = run_expert_on_taps_k(
                 self.action_expert,
                 taps.taps,
@@ -273,42 +293,78 @@ class PraxisModel(nn.Module):
                 frames_per_chunk=taps.frames_per_chunk,
                 tokens_per_frame=taps.tokens_per_frame,
                 noised_actions=x_a[None],
-                action_t_per_chunk=torch.full((1, kk), t_cur, device=dev),
+                action_t_per_chunk=torch.full((1, kk), t_a, device=dev),
                 proprio_per_chunk=pro,
             ).float()[0]
-            v = None if out.velocity is None else out.velocity.float()
-            if v is not None:
-                probe("velocity.out.video", v)
             probe("velocity.out.action", a)
-            return v, a
+            return a
+
+        def velocity(
+            text_in: Tensor, x_v: Tensor, x_a: Tensor, t_cur: float, decode: bool
+        ) -> tuple[Tensor | None, Tensor]:
+            v, taps = backbone_call(text_in, x_v, t_cur, decode)
+            return v, expert_call(taps, x_a, t_cur)
+
+        def combine(kind: str, cond: Tensor, unc: Tensor, scale: float) -> Tensor:
+            out = guidance_combine(cond, unc, scale)
+            probe(f"cfg_combine.{kind}.cond", cond)
+            probe(f"cfg_combine.{kind}.uncond", unc)
+            probe(f"cfg_combine.{kind}.out", out)
+            return out
 
         decode_uncond = trace is not None or float(settings.cfg_video_scale) != 1.0
-        for step in range(settings.num_steps):
-            t_cur, t_next = ts[step], ts[step + 1]
-            probe("pass.marker", torch.tensor([step, 0]))
-            v, a = velocity(text_c, xv, xa, t_cur, True)
-            assert v is not None
-            if guided:
-                assert text_u is not None
-                probe("pass.marker", torch.tensor([step, 1]))
-                v_u, a_u = velocity(text_u, xv, xa, t_cur, decode_uncond)
-                for kind, cond, unc, scale in (
-                    ("video", v, v_u, settings.cfg_video_scale),
-                    ("action", a, a_u, settings.cfg_scale),
+        action_steps = settings.action_steps or settings.num_steps
+        if action_steps != settings.num_steps:
+            ts_a = window_time_grid(action_steps, settings.t_shift)
+
+            def action_pass(step: int, kind: int, taps: ChunkCausalTaps, x_a: Tensor, t_a: float) -> Tensor:
+                # Marked again, since the step's backbone passes ran first, and with the action clock it reads.
+                probe("pass.marker", torch.tensor([step, kind]))
+                probe("velocity.in.t_a", torch.tensor(t_a, dtype=torch.float64))
+                return expert_call(taps, x_a, t_a)
+
+            j = 0
+            for step in range(settings.num_steps):
+                probe("pass.marker", torch.tensor([step, 0]))
+                v, taps = backbone_call(text_c, xv, ts[step], True)
+                assert v is not None
+                taps_u = None
+                if guided:
+                    assert text_u is not None
+                    probe("pass.marker", torch.tensor([step, 1]))
+                    v_u, taps_u = backbone_call(text_u, xv, ts[step], decode_uncond)
+                    if v_u is not None:
+                        v = combine("video", v, v_u, settings.cfg_video_scale)
+                while (
+                    j < action_steps
+                    and video_step_of_action_step(j, settings.num_steps, action_steps) == step
                 ):
-                    if unc is None:  # the unguided video is not needed
-                        continue
-                    out = guidance_combine(cond, unc, scale)
-                    probe(f"cfg_combine.{kind}.cond", cond)
-                    probe(f"cfg_combine.{kind}.uncond", unc)
-                    probe(f"cfg_combine.{kind}.out", out)
-                    if kind == "video":
-                        v = out
-                    else:
-                        a = out
-            dt = t_next - t_cur
-            xv = xv + dt * v
-            xa = xa + dt * a
+                    a = action_pass(step, 0, taps, xa, ts_a[j])
+                    if float(settings.cfg_scale) != 1.0:
+                        assert taps_u is not None
+                        a = combine(
+                            "action", a, action_pass(step, 1, taps_u, xa, ts_a[j]), settings.cfg_scale
+                        )
+                    xa = xa + (ts_a[j + 1] - ts_a[j]) * a
+                    j += 1
+                xv = xv + (ts[step + 1] - ts[step]) * v
+        else:
+            # The default keeps this loop, so its trace records each pass whole: the video, then the action velocity.
+            for step in range(settings.num_steps):
+                t_cur, t_next = ts[step], ts[step + 1]
+                probe("pass.marker", torch.tensor([step, 0]))
+                v, a = velocity(text_c, xv, xa, t_cur, True)
+                assert v is not None
+                if guided:
+                    assert text_u is not None
+                    probe("pass.marker", torch.tensor([step, 1]))
+                    v_u, a_u = velocity(text_u, xv, xa, t_cur, decode_uncond)
+                    if v_u is not None:  # the unguided video is not needed
+                        v = combine("video", v, v_u, settings.cfg_video_scale)
+                    a = combine("action", a, a_u, settings.cfg_scale)
+                dt = t_next - t_cur
+                xv = xv + dt * v
+                xa = xa + dt * a
         probe("out.video", xv)
         probe("out.action", xa)
         video = xv[:, :, d * lat :].contiguous()

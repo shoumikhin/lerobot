@@ -88,7 +88,14 @@ from .modeling_praxis import _praxis_numerics
 from .praxis_core import bimanual, layers as praxis_layers, single_arm, vae as praxis_vae
 from .praxis_core.action_expert import run_expert_on_taps_k
 from .praxis_core.robot_io import FRAMES_PER_TOKEN, contiguous_chunk_geometry, text_encoder_prompt
-from .praxis_core.sampler import ACTION_SALT, VIDEO_SALT, guidance_combine, seeded_normal, window_time_grid
+from .praxis_core.sampler import (
+    ACTION_SALT,
+    VIDEO_SALT,
+    guidance_combine,
+    seeded_normal,
+    video_step_of_action_step,
+    window_time_grid,
+)
 from .processor_praxis import tile_frames, tile_frames_bimanual
 
 if TYPE_CHECKING:
@@ -96,6 +103,7 @@ if TYPE_CHECKING:
 
     from .configuration_praxis import PraxisConfig
     from .modeling_praxis import PraxisPolicy
+    from .praxis_core.backbone import TapFeatures
     from .praxis_core.model import PraxisModel
 
 logger = logging.getLogger(__name__)
@@ -342,16 +350,18 @@ def _guided(velocities: list[Tensor], scale: float) -> Tensor:
 
 class _Sample(nn.Module):
     """The window's latents, actions and proprio, the clean latents unless the robot plays the first chunk, the
-    decoder rotary table of the chunk it plays, and the time grid in; that chunk's latents and actions before the
-    last Euler step, and the action velocity of each pass the last step combines, out. With one step, which runs no
-    decoder, there is no table.
+    decoder rotary table of the chunk it plays, and the time grid, then the actions' own one if they take more
+    steps, in; that chunk's latents and actions before the last Euler step of the actions, and the action velocity
+    of each pass that step combines, out. With one step, which runs no decoder, there is no table.
 
     It runs `PraxisModel.sample_window_joint` for the played chunk up to its last update: on each step the encoder
     tower for the task's text and, with guidance, for the blank caption, and the action expert on the taps of each
     pass whose actions the step combines; on every step but the last, the decoder tower for each pass whose video
     the step combines, and the Euler step. Without guidance of the actions, the sampler takes the guided pass's
     action velocity as it is, so the blank caption's pass runs no expert. The last step runs only the passes whose
-    action velocities it combines. The texts are fixed with the task, so the program holds them.
+    action velocities it combines. The texts are fixed with the task, so the program holds them. With more action
+    steps than steps, each action step runs the expert on the taps of its video step
+    (`video_step_of_action_step`), at its own time.
 
     The passes of a step run the encoder tower together (`EncoderTower.forward_chunk_causal_pair`), so each of its
     mixture-of-experts blocks reads its routed experts' weights once for both captions, and the decoder tower as one
@@ -368,6 +378,8 @@ class _Sample(nn.Module):
     Args:
         chunk (`int`):
             The window's chunk the robot plays: the first after a reset, the second after that.
+        action_steps (`int`):
+            The Euler steps of the actions, at least `steps`.
     """
 
     def __init__(
@@ -380,6 +392,7 @@ class _Sample(nn.Module):
         action_passes: int,
         action_scale: float,
         chunk: int,
+        action_steps: int,
     ):
         super().__init__()
         self.encoder = model.backbone.encoder
@@ -390,6 +403,7 @@ class _Sample(nn.Module):
         self.video_passes, self.video_scale = video_passes, video_scale
         self.action_passes, self.action_scale = action_passes, action_scale
         self.chunk = chunk
+        self.action_steps = action_steps
         self.register_buffer("text", texts[0])
         self.register_buffer("text_uncond", texts[1] if len(texts) > 1 else None)
 
@@ -398,7 +412,16 @@ class _Sample(nn.Module):
     ) -> tuple[Tensor, ...]:
         clean, inputs = (inputs[0], inputs[1:]) if self.chunk else (None, inputs)
         rope, *grid = inputs if self.steps > 1 else (None, *inputs)
-        times, step_sizes = grid[: self.steps], grid[self.steps :]
+        times, step_sizes, action_grid = (
+            grid[: self.steps],
+            grid[self.steps : 2 * self.steps - 1],
+            grid[2 * self.steps - 1 :],
+        )
+        action_times, action_step_sizes = (
+            (action_grid[: self.action_steps], action_grid[self.action_steps :])
+            if action_grid
+            else (times, step_sizes)
+        )
         dtype = self.encoder.registers.dtype
         frames = video.shape[2] // WINDOW_CHUNKS
         video = video.narrow(2, self.chunk * frames, frames)
@@ -407,38 +430,26 @@ class _Sample(nn.Module):
         anchor, clean = anchor.to(dtype), None if clean is None else clean.to(dtype)
         texts = [self.text] if self.text_uncond is None else [self.text, self.text_uncond]
         contexts = [praxis_layers.ContextCache() for _ in texts]
+        action_velocities: list[Tensor] = []
+        j = 0
         for i, time in enumerate(times):
             last = i == self.steps - 1
             noised, timesteps = video.to(dtype), time.to(dtype).expand(1, 1)
-            conds, action_velocities = [], []
             n = self.action_passes if last else len(texts)
             encoded = self.encoder.forward_chunk_causal_pair(
                 texts[:n], anchor, clean, noised, timesteps, contexts=contexts[:n], first_chunk=self.chunk
             )
-            for p, (cond, taps) in enumerate(encoded):
-                if not last:
-                    conds.append(cond)
-                if p >= self.action_passes:
-                    continue
-                velocity = run_expert_on_taps_k(
-                    self.expert,
-                    taps.taps,
-                    taps.embeddings,
-                    taps.rope_ids,
-                    global_spans=taps.global_spans,
-                    noised_span=taps.noised_span,
-                    clean_span=taps.clean_span,
-                    n_chunks=1,
-                    frames_per_chunk=taps.frames_per_chunk,
-                    tokens_per_frame=taps.tokens_per_frame,
-                    noised_actions=actions[None],
-                    action_t_per_chunk=time.expand(1, 1),
-                    proprio_per_chunk=proprio,
-                    first_chunk=self.chunk,
-                )
-                action_velocities.append(velocity.float()[0])
+            while j < self.action_steps and video_step_of_action_step(j, self.steps, self.action_steps) == i:
+                action_velocities = [
+                    self._expert(taps, actions, action_times[j], proprio)
+                    for _, taps in encoded[: self.action_passes]
+                ]
+                if j < self.action_steps - 1:
+                    actions = actions + action_step_sizes[j] * _guided(action_velocities, self.action_scale)
+                j += 1
             if last:
                 break
+            conds = [cond for cond, _ in encoded]
             passes = torch.cat(conds[: self.video_passes])
             video_velocities = self.decoder.forward_chunk_causal(
                 noised.expand(len(passes), -1, -1, -1, -1),
@@ -447,8 +458,26 @@ class _Sample(nn.Module):
                 rope=rope,
             ).float()
             video = video + step_sizes[i] * _guided(list(video_velocities.split(1)), self.video_scale)
-            actions = actions + step_sizes[i] * _guided(action_velocities, self.action_scale)
         return video, actions, *action_velocities
+
+    def _expert(self, taps: TapFeatures, actions: Tensor, time: Tensor, proprio: Tensor) -> Tensor:
+        """The action velocity of one pass, float32, on that pass's taps of the played chunk."""
+        return run_expert_on_taps_k(
+            self.expert,
+            taps.taps,
+            taps.embeddings,
+            taps.rope_ids,
+            global_spans=taps.global_spans,
+            noised_span=taps.noised_span,
+            clean_span=taps.clean_span,
+            n_chunks=1,
+            frames_per_chunk=taps.frames_per_chunk,
+            tokens_per_frame=taps.tokens_per_frame,
+            noised_actions=actions[None],
+            action_t_per_chunk=time.expand(1, 1),
+            proprio_per_chunk=proprio,
+            first_chunk=self.chunk,
+        ).float()[0]
 
 
 class _Actions(nn.Module):
@@ -1053,6 +1082,7 @@ class PraxisExportRecipe(ActionChunkRecipe):
                 action_passes,
                 settings.cfg_scale,
                 chunk,
+                settings.action_steps or settings.num_steps,
             )
         modules["actions_first"] = _Actions(policy, first=True)
         modules["actions"] = _Actions(policy, first=False)
@@ -1060,14 +1090,19 @@ class PraxisExportRecipe(ActionChunkRecipe):
         return {name: module.to(self._device) for name, module in modules.items()}
 
     def _constants(self) -> dict[str, np.ndarray]:
-        """The time of each step and its Euler step, on the sampler's float64 grid, as float32, and for each chunk
-        the robot plays, the decoder's rotary table of its positions."""
+        """The time of each step and its Euler step, on the sampler's float64 grid, as float32, and the actions' own
+        ones if they take more steps, and for each chunk the robot plays, the decoder's rotary table of its
+        positions."""
         settings = self.policy.sampler_settings
-        times = window_time_grid(settings.num_steps, settings.t_shift)
         constants = {}
-        for i in range(settings.num_steps):
-            constants[f"time_{i}"] = np.array([times[i]], dtype=np.float32)
-            constants[f"step_{i}"] = np.array([times[i + 1] - times[i]], dtype=np.float32)
+        grids = [("", settings.num_steps)]
+        if settings.action_steps not in (None, settings.num_steps):
+            grids.append(("action_", settings.action_steps))
+        for prefix, steps in grids:
+            times = window_time_grid(steps, settings.t_shift)
+            for i in range(steps):
+                constants[f"{prefix}time_{i}"] = np.array([times[i]], dtype=np.float32)
+                constants[f"{prefix}step_{i}"] = np.array([times[i + 1] - times[i]], dtype=np.float32)
         if settings.num_steps > 1:
             decoder = self.policy.model.backbone.decoder
             latent_hw = self._video_shape[3], self._video_shape[4]
@@ -1088,6 +1123,11 @@ class PraxisExportRecipe(ActionChunkRecipe):
         action_velocities = ["action_velocity", "action_velocity_uncond"][:action_passes]
         last = settings.num_steps - 1
         grid = [f"time_{i}" for i in range(settings.num_steps)] + [f"step_{i}" for i in range(last)]
+        last_step = f"step_{last}"
+        if settings.action_steps not in (None, settings.num_steps):
+            grid += [f"action_time_{j}" for j in range(settings.action_steps)]
+            grid += [f"action_step_{j}" for j in range(settings.action_steps - 1)]
+            last_step = f"action_step_{settings.action_steps - 1}"
         if last:
             grid = [_decoder_rope(played), *grid]
         clean = [CLEAN] if played != FIRST_CHUNK else []
@@ -1102,7 +1142,7 @@ class PraxisExportRecipe(ActionChunkRecipe):
                 [VIDEO, ACTIONS, *action_velocities],
             ),
         ]
-        finish = [ACTIONS, *action_velocities, f"step_{last}", self._state]
+        finish = [ACTIONS, *action_velocities, last_step, self._state]
         return [*runs, ProgramRun("actions", actions, finish, [ACTION])]
 
     def _play(
