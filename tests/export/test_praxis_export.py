@@ -1144,6 +1144,23 @@ def test_the_nvfp4_grouped_gemm_plugins_round_as_pytorch_does(monkeypatch):
     assert torch.equal(out, expected_out)
 
 
+def test_the_float8_grouped_gemm_plugin_is_not_registered_without_float8_tensor_cores(monkeypatch):
+    """Below sm_89, such as an A100 or a Jetson Orin, Triton refuses the kernel's float8 type."""
+    from lerobot.policies.praxis import export_float8_grouped_mm
+
+    tried = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        export_float8_grouped_mm, "_triton_op", lambda: lambda *args, **kwargs: tried.append(args)
+    )
+    for capability in ((8, 0), (8, 6), (8, 7)):
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda *args, capability=capability: capability
+        )
+        assert export_float8_grouped_mm._register() is None
+    assert tried == []
+
+
 def test_the_float8_grouped_gemm_plugin_takes_the_deepest_pipeline_that_fits(monkeypatch):
     """With tcgen05 (sm_100, sm_110) 3 stages need more shared memory than TensorRT gives a plugin kernel, and the
     kernel takes the tiles measured fastest there."""

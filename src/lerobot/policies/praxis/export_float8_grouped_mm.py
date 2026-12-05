@@ -70,7 +70,8 @@ def _float8_grouped_mm_eager(
 
 def _register() -> praxis_layers.Float8GroupedMM | None:
     triton_op = _triton_op()
-    if triton_op is None or not torch.cuda.is_available():
+    # Float8 tensor cores start at sm_89: below it, Triton refuses the kernel's float8 type.
+    if triton_op is None or not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
         return None
     block_m, block_n, block_k = (
         TCGEN05_TILES if (10, 0) <= torch.cuda.get_device_capability() < (12, 0) else TILES
