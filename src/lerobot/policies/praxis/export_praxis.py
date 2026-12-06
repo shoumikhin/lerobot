@@ -48,6 +48,10 @@ action expert, and no other token attends it. So `sample` runs the towers and th
 plays alone, at its rotary positions in the window, and steps only that chunk's latents and actions. With
 `--weights_as_inputs`, `sample_first` and `sample` share their weights; on CUDA they always share the expert banks,
 nearly all of them.
+
+The programs hold the text of the exported task. With more tasks in `--known_tasks`, the sample programs take the task's
+text instead, as the rows of a table of every known task's text (`task_tokens`, without a tokenizer), padded to the
+longest, and hide the padded rows from attention. The bundle then runs any of those tasks, and only those.
 """
 
 from __future__ import annotations
@@ -64,13 +68,14 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
-from lerobot.bundle.manifest import NOISE, ProgramRun
+from lerobot.bundle.manifest import NOISE, TASK_EMBEDDINGS, TASK_LENGTH, ProgramRun
 from lerobot.export.backends.executorch_tensorrt import ExecuTorchTensorRTConfig, torch_tensorrt_has_setting
 from lerobot.export.recipe import (
     ActionChunkRecipe,
     Part,
     ProgramCheck,
     RunPlan,
+    TaskTokenData,
     TestCase,
     play_from_reset,
     preprocessor_renames,
@@ -360,9 +365,10 @@ class _Sample(nn.Module):
     pass whose actions the step combines; on every step but the last, the decoder tower for each pass whose video
     the step combines, and the Euler step. Without guidance of the actions, the sampler takes the guided pass's
     action velocity as it is, so the blank caption's pass runs no expert. The last step runs only the passes whose
-    action velocities it combines. The texts are fixed with the task, so the program holds them. With more action
-    steps than steps, each action step runs the expert on the taps of its video step
-    (`video_step_of_action_step`), at its own time.
+    action velocities it combines. The program holds the texts, or with several known tasks takes the task's text
+    and its count of real rows (`task_embeddings`, `task_length`) after the proprio, and hides the padded rows
+    from attention when the texts come padded (`masked`). With more action steps than steps, each action step runs
+    the expert on the taps of its video step (`video_step_of_action_step`), at its own time.
 
     The passes of a step run the encoder tower together (`EncoderTower.forward_chunk_causal_pair`), so each of its
     mixture-of-experts blocks reads its routed experts' weights once for both captions, and the decoder tower as one
@@ -381,6 +387,8 @@ class _Sample(nn.Module):
             The window's chunk the robot plays: the first after a reset, the second after that.
         action_steps (`int`):
             The Euler steps of the actions, at least `steps`.
+        masked (`bool`):
+            Whether the task's text, an input when `texts[0]` is None, comes padded to more rows than it has.
     """
 
     def __init__(
@@ -394,6 +402,7 @@ class _Sample(nn.Module):
         action_scale: float,
         chunk: int,
         action_steps: int,
+        masked: bool = False,
     ):
         super().__init__()
         self.encoder = model.backbone.encoder
@@ -405,12 +414,18 @@ class _Sample(nn.Module):
         self.action_passes, self.action_scale = action_passes, action_scale
         self.chunk = chunk
         self.action_steps = action_steps
+        self.masked = masked
         self.register_buffer("text", texts[0])
         self.register_buffer("text_uncond", texts[1] if len(texts) > 1 else None)
 
     def forward(
         self, anchor: Tensor, video: Tensor, actions: Tensor, proprio: Tensor, *inputs: Tensor
     ) -> tuple[Tensor, ...]:
+        dtype = self.encoder.registers.dtype
+        text, length = self.text, None
+        if text is None:
+            (task, task_length), inputs = inputs[:2], inputs[2:]
+            text, length = task.to(dtype)[None], task_length if self.masked else None
         clean, inputs = (inputs[0], inputs[1:]) if self.chunk else (None, inputs)
         rope, *grid = inputs if self.steps > 1 else (None, *inputs)
         times, step_sizes, action_grid = (
@@ -423,13 +438,13 @@ class _Sample(nn.Module):
             if action_grid
             else (times, step_sizes)
         )
-        dtype = self.encoder.registers.dtype
         frames = video.shape[2] // WINDOW_CHUNKS
         video = video.narrow(2, self.chunk * frames, frames)
         actions = actions.narrow(0, self.chunk * frames, frames)
         proprio = proprio.narrow(1, self.chunk, 1)
         anchor, clean = anchor.to(dtype), None if clean is None else clean.to(dtype)
-        texts = [self.text] if self.text_uncond is None else [self.text, self.text_uncond]
+        texts = [text] if self.text_uncond is None else [text, self.text_uncond]
+        lengths = [length, None]
         contexts = [praxis_layers.ContextCache() for _ in texts]
         action_velocities: list[Tensor] = []
         j = 0
@@ -438,7 +453,14 @@ class _Sample(nn.Module):
             noised, timesteps = video.to(dtype), time.to(dtype).expand(1, 1)
             n = self.action_passes if last else len(texts)
             encoded = self.encoder.forward_chunk_causal_pair(
-                texts[:n], anchor, clean, noised, timesteps, contexts=contexts[:n], first_chunk=self.chunk
+                texts[:n],
+                anchor,
+                clean,
+                noised,
+                timesteps,
+                contexts=contexts[:n],
+                first_chunk=self.chunk,
+                text_lengths=lengths[:n],
             )
             while j < self.action_steps and video_step_of_action_step(j, self.steps, self.action_steps) == i:
                 action_velocities = [
@@ -769,6 +791,7 @@ class PraxisExportRecipe(ActionChunkRecipe):
                 "cannot be checked against it."
             )
         self._texts = self._encoded_texts()
+        self._task_table(frame)
         stacked = {name: np.stack([tick[name] for tick in ticks]) for name in self._features}
         return TestCase(stacked, noise, actions, self._scale())
 
@@ -798,9 +821,9 @@ class PraxisExportRecipe(ActionChunkRecipe):
             chunks.append(torch.cat([video.flatten(), actions.flatten()]))
         return torch.stack(chunks).numpy()
 
-    def _rollout(self, ticks: list[dict[str, np.ndarray]], seed: int) -> np.ndarray:
+    def _rollout(self, ticks: list[dict[str, np.ndarray]], seed: int, task: str | None = None) -> np.ndarray:
         """The action `lerobot-rollout` plays at each of `ticks` from a reset, the policy seeding its noise with
-        `seed`."""
+        `seed`, for `task`, by default the exported one."""
         config = self.policy.config
         saved, config.seed = config.seed, seed
         try:
@@ -808,7 +831,7 @@ class PraxisExportRecipe(ActionChunkRecipe):
             played = []
             with torch.no_grad():
                 for frame in ticks:
-                    batch = self.preprocessor(self._observation(frame, self.task))
+                    batch = self.preprocessor(self._observation(frame, task or self.task))
                     output = self.policy.select_action(batch)
                     actions = self.postprocessor(
                         transition_to_policy_action(policy_output_to_transition(output))
@@ -834,6 +857,46 @@ class PraxisExportRecipe(ActionChunkRecipe):
             if policy.sampler_settings.guided:
                 texts.append(policy._text.encode_uncond())
         return [text.to(self._device, policy.model.dtype) for text in texts]
+
+    def _task_table(self, frame: dict[str, np.ndarray]) -> None:
+        """With more than one known task, the text of each as the policy encodes it, for one table of their rows.
+
+        The dataset's tasks are left out: each is a pass of the text encoder, and a dataset can hold thousands.
+        """
+        tasks = list(dict.fromkeys([self.task, *self.cfg.known_tasks]))
+        self._task_texts: dict[str, Tensor] = {}
+        if len(tasks) == 1:
+            return
+        self._task_texts = {self.task: self._texts[0]}
+        for task in tasks[1:]:
+            self._task_texts[task] = self._encoded_task(frame, task)
+        lengths = {task: int(text.shape[1]) for task, text in self._task_texts.items()}
+        self._task_rows = self.cfg.max_task_tokens or max(lengths.values())
+        if too_long := [task for task, length in lengths.items() if length > self._task_rows]:
+            raise ValueError(
+                f"The known tasks {too_long} are longer than --max_task_tokens={self._task_rows} rows of text."
+            )
+
+    def _encoded_task(self, frame: dict[str, np.ndarray], task: str) -> Tensor:
+        """The text of `task` as the policy's session encodes it from the preprocessor's output."""
+        policy = self.policy
+        self._reset()
+        with torch.no_grad():
+            policy._push_observations(self.preprocessor(self._observation(frame, task)))
+        env = policy.sessions()[0]
+        with _praxis_numerics():
+            text = (
+                env.text if env.text is not None else policy._text.encode_text(text_encoder_prompt(env.task))
+            )
+        self._reset()
+        return text.to(self._device, policy.model.dtype)
+
+    def _task_values(self, task: str) -> dict[str, np.ndarray]:
+        """The `task_embeddings` and `task_length` the bundle makes for `task`: its rows in float32, padded."""
+        text = self._task_texts[task][0]
+        rows = np.zeros((self._task_rows, text.shape[1]), np.float32)
+        rows[: len(text)] = text.float().cpu().numpy()
+        return {TASK_EMBEDDINGS: rows, TASK_LENGTH: np.array([len(text)], np.int64)}
 
     def _scale(self) -> np.ndarray:
         """Robot units per normalized unit of each arm's DROID actions: half the q99 spread of the position and
@@ -891,18 +954,26 @@ class PraxisExportRecipe(ActionChunkRecipe):
                     layer.to_nvfp4()
         stacked = {name: np.stack([tick[name] for tick in ticks]) for name in self._features}
         assert self._case.noise is not None
+        cases = [
+            (self._case.frame, self._case.noise, self._case.actions, self.task),
+            (stacked, noise, expected, self.task),
+        ]
+        if self._task_texts:
+            # Another known task, the one with the fewest rows, so the most padding.
+            other = min(
+                self._task_texts, key=lambda task: (task == self.task, self._task_texts[task].shape[1])
+            )
+            cases.append((stacked, noise, self._rollout(ticks, seed, other), other))
         with self._plain_pytorch():
             modules = self._modules()
             examples: dict[str, tuple[Tensor, ...]] = {}
             history = dict.fromkeys([*self._cameras, self._state], self._executed + 1)
-            for frames, case_noise, case_actions in (
-                (self._case.frame, self._case.noise, self._case.actions),
-                (stacked, noise, expected),
-            ):
+            for frames, case_noise, case_actions, task in cases:
+                task_values = self._task_values(task) if self._task_texts else {}
                 actions = play_from_reset(
                     modules,
                     self._chunk_runs(),
-                    self._constants(),
+                    {**self._constants(), **task_values},
                     history,
                     (),
                     frames,
@@ -912,8 +983,9 @@ class PraxisExportRecipe(ActionChunkRecipe):
                 )
                 difference = float((np.abs(actions - case_actions) / self._case.action_scale).max())
                 logger.info(
-                    "Parts against the policy over %d ticks: largest difference %.2e (tolerance %g)",
+                    "Parts against the policy over %d ticks of %r: largest difference %.2e (tolerance %g)",
                     len(actions),
+                    task,
                     difference,
                     self.tolerance,
                 )
@@ -1073,8 +1145,21 @@ class PraxisExportRecipe(ActionChunkRecipe):
             runs=later,
             first_runs=[first],
             constants=self._constants(),
+            task_tokens=self._task_tokens(),
             history=dict.fromkeys([*self._cameras, self._state], self._executed + 1),
         )
+
+    def _task_tokens(self) -> TaskTokenData | None:
+        """With several known tasks, the table of their texts' rows, and the ids of each task's rows in it."""
+        if not self._task_texts:
+            return None
+        ids, start = {}, 0
+        for task, text in self._task_texts.items():
+            ids[task] = list(range(start, start + text.shape[1]))
+            start += text.shape[1]
+        table = torch.cat([text[0] for text in self._task_texts.values()])
+        # The policy strips the task before its tokenizer, so a task with other spacing is the same task.
+        return TaskTokenData([["strip"]], None, table, ids, self._task_rows)
 
     def _passes(self) -> tuple[int, int]:
         """The passes whose video velocities and whose action velocities the sampler combines: 2 with guidance."""
@@ -1091,7 +1176,7 @@ class PraxisExportRecipe(ActionChunkRecipe):
         for name, chunk in (("sample_first", FIRST_CHUNK), ("sample", LATER_CHUNK)):
             modules[name] = _Sample(
                 policy.model,
-                self._texts,
+                [None, *self._texts[1:]] if self._task_texts else self._texts,
                 settings.num_steps,
                 video_passes,
                 settings.cfg_video_scale,
@@ -1099,6 +1184,7 @@ class PraxisExportRecipe(ActionChunkRecipe):
                 settings.cfg_scale,
                 chunk,
                 settings.action_steps or settings.num_steps,
+                masked=any(text.shape[1] < self._task_rows for text in self._task_texts.values()),
             )
         modules["actions_first"] = _Actions(policy, first=True)
         modules["actions"] = _Actions(policy, first=False)
@@ -1147,6 +1233,7 @@ class PraxisExportRecipe(ActionChunkRecipe):
         if last:
             grid = [_decoder_rope(played), *grid]
         clean = [CLEAN] if played != FIRST_CHUNK else []
+        task = [TASK_EMBEDDINGS, TASK_LENGTH] if self._task_texts else []
         sample = "sample_first" if played == FIRST_CHUNK else "sample"
         runs = [
             ProgramRun("encode", "encode", [*self._cameras, self._state], [ANCHOR, CLEAN, PROPRIO]),
@@ -1154,7 +1241,7 @@ class PraxisExportRecipe(ActionChunkRecipe):
             ProgramRun(
                 sample,
                 sample,
-                [ANCHOR, VIDEO, ACTIONS, PROPRIO, *clean, *grid],
+                [ANCHOR, VIDEO, ACTIONS, PROPRIO, *task, *clean, *grid],
                 [VIDEO, ACTIONS, *action_velocities],
             ),
         ]

@@ -213,6 +213,10 @@ def _trace(cfg: ExportConfig, request: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(
             "--max_task_tokens applies only to a policy whose bundle takes any task, such as pi0.5."
         )
+    if set(cfg.known_tasks) - {recipe.task} and plan.task_tokens is None:
+        raise ValueError(
+            "--known_tasks applies only to a policy whose bundle takes the task, such as pi0.5 or Praxis-1."
+        )
     test_case = recipe.test_case()
     runs = runs if plan.runs is None else _reading_weights(plan.runs, weight_inputs)
     first_runs = [_reading_weights(chunk, weight_inputs) for chunk in plan.first_runs]

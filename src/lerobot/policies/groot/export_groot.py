@@ -617,7 +617,7 @@ class GrootExportRecipe(ChainRecipe):
         # A dataset without episodes has no tasks.
         tasks = None if self._metadata is None else self._metadata.tasks
         dataset_tasks = [] if tasks is None else [str(task) for task in tasks.index]
-        known_tasks = list(dict.fromkeys([self.task, *dataset_tasks]))
+        known_tasks = list(dict.fromkeys([self.task, *dataset_tasks, *self.cfg.known_tasks]))
         checked = list(dict.fromkeys([*known_tasks, *EDGE_CASE_TASKS]))
         texts = [clean(self._prompt_ops, task) for task in checked]
         token_ids = dict(zip(checked, tokenize(tokenizer_file, texts), strict=True))

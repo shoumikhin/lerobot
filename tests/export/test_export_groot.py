@@ -440,6 +440,11 @@ def test_export_keeps_the_dataset_tasks_that_fit_the_token_budget(checkpoint, tm
     assert list(GrootExportRecipe(cfg)._prompt["known_tasks"]) == [TASK]
 
 
+def test_the_bundle_also_runs_the_known_tasks(checkpoint, tmp_path):
+    cfg = _export_config(GrootConfig.from_pretrained(checkpoint), tmp_path, known_tasks=["open the drawer"])
+    assert list(GrootExportRecipe(cfg)._prompt["known_tasks"]) == [TASK, "open the drawer"]
+
+
 @pytest.mark.dataset
 def test_export_refuses_a_camera_the_dataset_marks_as_a_depth_map(checkpoint, tmp_path):
     from lerobot.configs.default import DatasetConfig

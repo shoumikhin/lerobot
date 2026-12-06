@@ -657,7 +657,7 @@ class PI05ExportRecipe(PaliGemmaChainRecipe):
         # A dataset without episodes has no tasks.
         tasks = None if self._metadata is None else self._metadata.tasks
         dataset_tasks = [] if tasks is None else [str(t) for t in tasks.index]
-        known_tasks = list(dict.fromkeys([self.task, *dataset_tasks]))
+        known_tasks = list(dict.fromkeys([self.task, *dataset_tasks, *cfg.known_tasks]))
         # The policy's processor makes a prompt for an empty dataset task too, so only the exported one counts.
         if not clean(TASK_PROMPT_OPS[:-1], self.task).strip():
             raise ValueError(
