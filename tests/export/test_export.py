@@ -796,6 +796,18 @@ def test_the_compile_step_says_which_quantization_needs_a_module_that_does_not_i
         compile_part(tmp_path, "fp8")
 
 
+def run_export_in_this_process(monkeypatch, *args: str) -> None:
+    """Export with every step in the test's process, so that its patches reach them."""
+
+    def run_step_in_this_process(work, name, request):
+        # Through JSON, as between processes.
+        return json.loads(json.dumps(worker.STEPS[request["step"]](json.loads(json.dumps(request)))))
+
+    monkeypatch.setattr(lerobot_export, "_run_step", run_step_in_this_process)
+    monkeypatch.setattr(worker, "set_log_level", lambda level: None)
+    run_export(*args)
+
+
 def test_each_parts_compile_options_reach_the_backend_that_compiles_it(checkpoint, tmp_path, monkeypatch):
     """From the recipe's part, through the trace step and the compile step's request, to a backend that takes
     them."""
@@ -822,6 +834,36 @@ def test_each_parts_compile_options_reach_the_backend_that_compiles_it(checkpoin
     monkeypatch.setattr(worker, "set_log_level", lambda level: None)
     run_export(f"--policy.path={checkpoint}", f"--output_dir={tmp_path / 'b'}")
     assert seen == {"model": {"setting": "model"}}
+
+
+def test_each_parts_operator_modules_are_imported_before_its_compile_step_loads_it(
+    checkpoint, tmp_path, monkeypatch
+):
+    """A program that holds a custom operator loads only where a module registered it, and the compile step runs
+    in a process of its own."""
+    load = ExportRecipe.load.__func__
+
+    def load_with_operators(cls, cfg):
+        recipe = load(cls, cfg)
+        parts = recipe.parts
+        recipe.parts = lambda: (
+            replace(part, operator_modules=(f"registers_{part.name}",)) for part in parts()
+        )
+        return recipe
+
+    order = []
+    import_module, export_load = worker.importlib.import_module, torch.export.load
+
+    def record_import(name):
+        if not name.startswith("registers_"):
+            return import_module(name)
+        order.append(f"import {name}")
+
+    monkeypatch.setattr(worker.importlib, "import_module", record_import)
+    monkeypatch.setattr(torch.export, "load", lambda path: order.append(f"load {path}") or export_load(path))
+    monkeypatch.setattr(ExportRecipe, "load", classmethod(load_with_operators))
+    run_export_in_this_process(monkeypatch, f"--policy.path={checkpoint}", f"--output_dir={tmp_path / 'b'}")
+    assert [line.split("/")[-1] for line in order] == ["import registers_model", "model.pt2"]
 
 
 def test_the_compile_step_names_what_its_backend_needs_installed(tmp_path, monkeypatch):
