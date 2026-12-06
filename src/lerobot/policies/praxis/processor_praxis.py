@@ -208,7 +208,13 @@ def tile_frames(
     return tiles.round().clamp_(0, 255).to(torch.uint8)
 
 
-def tile_views_bimanual(frames: dict[str, Tensor], tile_height: int, tile_width: int) -> dict[str, Tensor]:
+def tile_views_bimanual(
+    frames: dict[str, Tensor],
+    tile_height: int,
+    tile_width: int,
+    aspect_tol: float = ASPECT_TOL,
+    antialias: bool = True,
+) -> dict[str, Tensor]:
     """The tiles of the bimanual rig's views (`bimanual.canvas_clip`'s fit rule), one tensor per key.
 
     The views share one fitted height (`fit_row_sizes`: each view scaled to fit a 416 px box with
@@ -227,7 +233,13 @@ def tile_views_bimanual(frames: dict[str, Tensor], tile_height: int, tile_width:
         if f.dtype != torch.uint8:
             f = (f.float() * 255.0).round().clamp_(0, 255).to(torch.uint8)
         flat[key] = f
-    tiles = dict(zip(keys, tile_frames_bimanual(list(flat.values()), tile_height, tile_width), strict=True))
+    tiles = dict(
+        zip(
+            keys,
+            tile_frames_bimanual(list(flat.values()), tile_height, tile_width, aspect_tol, antialias),
+            strict=True,
+        )
+    )
     out = {}
     for key in keys:
         lead = frames[key].shape[:-3]
@@ -237,14 +249,23 @@ def tile_views_bimanual(frames: dict[str, Tensor], tile_height: int, tile_width:
     return out
 
 
-def tile_frames_bimanual(frames: list[Tensor], tile_height: int, tile_width: int) -> list[Tensor]:
+def tile_frames_bimanual(
+    frames: list[Tensor],
+    tile_height: int,
+    tile_width: int,
+    aspect_tol: float = ASPECT_TOL,
+    antialias: bool = True,
+) -> list[Tensor]:
     """The tiles of the bimanual rig's uint8 views ``(N, 3, H, W)``: uint8 ``(N, 3, tile_height, tile_width)``.
 
-    The fit rule of `tile_views_bimanual`, on the device of the frames. A program exported for a GPU tiles there.
+    The canvas rule of `bimanual.canvas_clip`, on the device of the frames. A program exported for a GPU tiles
+    there. Without ``antialias`` each view takes the single-arm tile rule of `tile_frames` on its own.
     """
     native = [(int(f.shape[-2]), int(f.shape[-1])) for f in frames]
     if all(n == (tile_height, tile_width) for n in native):
         return list(frames)
+    if not antialias:
+        return [tile_frames(f, tile_height, tile_width, aspect_tol) for f in frames]
     resize, trimmed = bimanual.fit_row_sizes(native, bimanual.RESTRICT_SIDE, bimanual.SPATIAL_PATCH)
     if any(tr != (tile_height, tile_width) for tr in trimmed):
         raise ValueError(
@@ -290,7 +311,11 @@ class PraxisTileViewsProcessorStep(ObservationProcessorStep):
         if self.fit_rule == "bimanual" and present:
             if len(present) != len(self.camera_keys):
                 raise ValueError(f"the bimanual canvas needs every view of {self.camera_keys}, got {present}")
-            out.update(tile_views_bimanual({k: out[k] for k in present}, self.tile_height, self.tile_width))
+            out.update(
+                tile_views_bimanual(
+                    {k: out[k] for k in present}, self.tile_height, self.tile_width, self.aspect_tol, self.antialias
+                )
+            )
             return out
         for key in present:
             out[key] = tile_views(

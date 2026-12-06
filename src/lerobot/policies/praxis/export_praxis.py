@@ -315,7 +315,7 @@ class _Encode(nn.Module):
         *cameras, states = inputs
         frames = [camera[: self.executed].permute(0, 3, 1, 2) for camera in cameras]
         if self.arms > 1:
-            tiles = tile_frames_bimanual(frames, self.tile_height, self.tile_width)
+            tiles = tile_frames_bimanual(frames, self.tile_height, self.tile_width, self.aspect_tol, self.antialias)
         else:
             tiles = [
                 tile_frames(view, self.tile_height, self.tile_width, self.aspect_tol, self.antialias)
