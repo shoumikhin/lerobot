@@ -26,6 +26,7 @@ import signal
 import stat
 import subprocess
 import sys
+import weakref
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -807,7 +808,38 @@ def test_the_compile_step_runs_without_autograd_and_tf32(tmp_path, monkeypatch):
     assert seen == [(False, False, False)]
 
 
-def compile_part(tmp_path, quantize):
+@pytest.mark.parametrize("compile_options", [None, {"setting": True}], ids=["no_options", "options"])
+def test_the_compile_step_leaves_the_backend_the_only_reference_to_the_program(
+    tmp_path, monkeypatch, compile_options
+):
+    """A backend frees the traced program, and with it the part's weights, once it no longer needs it."""
+    freed = []
+
+    def compile(self, program, path, **options):
+        reference = weakref.ref(program)
+        del program
+        freed.append(reference() is None)
+
+    monkeypatch.setattr(TorchTestBackend, "compile", compile)
+    compile_part(tmp_path, None, compile_options)
+    assert freed == [True]
+
+
+def test_the_compile_step_removes_the_traced_part_before_the_backend_writes_its_program(
+    tmp_path, monkeypatch
+):
+    """A traced part holds the part's weights, so it is off the disk before the compiled program is written."""
+    traced = []
+    monkeypatch.setattr(
+        TorchTestBackend,
+        "compile",
+        lambda self, program, path, **options: traced.append((tmp_path / "part.pt2").exists()),
+    )
+    compile_part(tmp_path, None)
+    assert traced == [False]
+
+
+def compile_part(tmp_path, quantize, compile_options=None):
     with torch.no_grad():
         program = torch.export.export(torch.nn.Linear(2, 2), (torch.zeros(1, 2),))
     torch.export.save(program, tmp_path / "part.pt2")
@@ -818,6 +850,7 @@ def compile_part(tmp_path, quantize):
             "path": str(tmp_path / "out.pt2"),
             "plugins": [],
             "quantize": quantize,
+            "compile_options": compile_options,
         }
     )
 

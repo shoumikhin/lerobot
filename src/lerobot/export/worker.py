@@ -273,6 +273,8 @@ def _quantized(cfg: ExportConfig, part: Part, recipe: ExportRecipe) -> contextli
 def compile_step(request: dict[str, Any]) -> dict[str, Any]:
     """Compile the saved program `request["program"]` with `request["backend"]` into `request["path"]`.
 
+    Removes the saved program once it is loaded, since nothing reads it again.
+
     Returns the name of the data file the backend wrote beside it, if any.
     """
     for plugin in request["plugins"]:
@@ -293,18 +295,30 @@ def compile_step(request: dict[str, Any]) -> dict[str, Any]:
     try:
         # Lowering needs no autograd, and some of ExecuTorch's passes fail when it records them (complex views).
         with torch.no_grad():
-            # The trace step of this export wrote the program.
-            options = request.get("compile_options")
-            data = backend.compile(
-                torch.export.load(request["program"]),  # nosec B614
-                path,
-                **({"compile_options": options} if options else {}),
-            )
+            # The trace step of this export wrote the program. It is passed without a name here, so that
+            # `compile` holds its only reference and can free it once it no longer needs it.
+            # Two plain calls, since a call that unpacks `**` keyword arguments holds the program in its tuple of
+            # arguments until `compile` returns.
+            if options := request.get("compile_options"):
+                data = backend.compile(_load_traced(Path(request["program"])), path, compile_options=options)
+            else:
+                data = backend.compile(_load_traced(Path(request["program"])), path)
     except ImportError as error:
         if not backend.packages:
             raise
         raise backend.install_error(error) from error
     return {"data": None if data is None else data.name}
+
+
+def _load_traced(path: Path) -> torch.export.ExportedProgram:
+    """Load the program the trace step saved at `path`, and remove its file.
+
+    The file holds the part's weights, as large as the program the backend writes from it, so removing it first
+    keeps the two off the disk at once: the largest part of a large policy needs that much less free disk.
+    """
+    program = torch.export.load(path)  # nosec B614
+    path.unlink()
+    return program
 
 
 def check_step(request: dict[str, Any]) -> dict[str, Any]:
