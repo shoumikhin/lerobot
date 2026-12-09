@@ -43,6 +43,9 @@ class PaddedConv(nn.Module):
     [
         (3, (2, 2, 1, 1, 2, 0), 1, 0, True),
         (1, (), 1, 0, True),
+        (2, (), 2, 0, True),
+        (3, (2, 2, 1, 1, 1, 0), 2, 0, True),
+        (2, (), 3, 0, False),
         (3, (2, 2, 1, 1, 2, 0), 4, 0, False),
         (3, (2, 2, 1, 1, 2, 0), 1, 1, False),
         (3, (2, 2, 1, 1, 2, 1), 1, 0, False),
@@ -61,6 +64,44 @@ def test_single_frame_convolution(kernel_depth, sides, depth, value, rewrite):
     assert bool(program.graph.find_nodes(op="call_function", target=torch.ops.aten.conv3d.default)) != rewrite
     assert bool(program.graph.find_nodes(op="call_function", target=torch.ops.aten.conv2d.default)) == rewrite
     torch.testing.assert_close(program.module()(x), model(x))
+
+
+class PatchEmbedding(nn.Module):
+    """A video vision tower's patch embedding: the kernel and its stride cover all of a patch's frames and pixels."""
+
+    def __init__(self, dtype=None):
+        super().__init__()
+        self.conv = nn.Conv3d(3, 8, (2, 4, 4), stride=(2, 4, 4))
+        self.dtype = dtype
+
+    def forward(self, x):
+        with torch.autocast("cpu", self.dtype or torch.bfloat16, enabled=self.dtype is not None):
+            return self.conv(x)
+
+
+@pytest.mark.parametrize("dtype", [None, torch.bfloat16], ids=["float32", "bfloat16_autocast"])
+def test_patch_embedding_becomes_a_linear_layer(dtype):
+    model = PatchEmbedding(dtype)
+    x = torch.randn(6, 3, 2, 4, 4)
+    # As in the export's trace step. A decomposed autocast region leaves only casts of the weights and inputs.
+    program = torch.export.export(model, (x,)).run_decompositions({})
+    lower_single_frame_convs(program)
+    graph = program.run_decompositions({}).graph
+    assert not graph.find_nodes(op="call_function", target=torch.ops.aten.conv3d.default)
+    assert graph.find_nodes(op="call_function", target=torch.ops.aten.linear.default)
+    torch.testing.assert_close(
+        program.module()(x), model(x), **({"atol": 2e-2, "rtol": 2e-2} if dtype else {})
+    )
+
+
+def test_channels_last_frames_still_become_channels():
+    model = PaddedConv(2, ())
+    # The frames of a channel are not next to each other in memory, so they cannot be viewed as channels.
+    x = torch.randn(2, 4, 2, 12, 13).to(memory_format=torch.channels_last_3d)
+    program = torch.export.export(model, (x,))
+    lower_single_frame_convs(program)
+    assert program.graph.find_nodes(op="call_function", target=torch.ops.aten.conv2d.default)
+    torch.testing.assert_close(program.run_decompositions({}).module()(x), model(x))
 
 
 def test_an_unbatched_frame_keeps_the_conv3d():
@@ -85,10 +126,15 @@ def test_a_replicate_pad_keeps_the_conv3d():
     torch.testing.assert_close(program.module()(x), model(x))
 
 
-def test_a_convolution_that_pads_time_itself_keeps_its_frames():
-    model = PaddedConv(3, (2, 2, 1, 1, 2, 0))
-    model.conv.padding = (1, 1, 0)
-    x = torch.randn(1, 4, 1, 8, 8)
+@pytest.mark.parametrize(
+    ("kernel_depth", "sides", "depth", "padding", "stride"),
+    [(3, (2, 2, 1, 1, 2, 0), 1, (1, 1, 0), (1, 2, 1)), (2, (), 2, (1, 0, 0), (3, 2, 1))],
+)
+def test_a_convolution_that_pads_time_itself_keeps_its_frames(kernel_depth, sides, depth, padding, stride):
+    # With a long time stride, a convolution that pads time also makes one frame, but its taps start on the padding.
+    model = PaddedConv(kernel_depth, sides)
+    model.conv.padding, model.conv.stride = padding, stride
+    x = torch.randn(1, 4, depth, 8, 8)
     program = torch.export.export(model, (x,))
     lower_single_frame_convs(program)
     assert program.graph.find_nodes(op="call_function", target=torch.ops.aten.conv3d.default)
@@ -131,14 +177,33 @@ def test_input_supplied_kernel():
     assert program.graph.find_nodes(op="call_function", target=torch.ops.aten.conv3d.default)
 
 
-def test_xnnpack_delegates_the_convolution(tmp_path, caplog):
+@pytest.mark.parametrize(
+    ("model", "x"),
+    [
+        (PaddedConv(3, (2, 2, 1, 1, 2, 0)), torch.rand(2, 4, 1, 12, 13)),
+        (PatchEmbedding(), torch.rand(6, 3, 2, 4, 4)),
+    ],
+    ids=["causal", "patch_embedding"],
+)
+def test_xnnpack_delegates_the_convolution(tmp_path, caplog, model, x):
     from executorch.exir._serialize._program import deserialize_pte_binary
 
-    model = PaddedConv(3, (2, 2, 1, 1, 2, 0))
-    x = torch.rand(2, 4, 1, 12, 13)
     path = tmp_path / "single-frame.pte"
-    ExecuTorchXNNPACKConfig().compile(torch.export.export(model, (x,)), path)
+    ExecuTorchXNNPACKConfig().compile(torch.export.export(model, (x,)).run_decompositions({}), path)
     assert "neither contiguous nor channels-last" not in caplog.text
     plan = deserialize_pte_binary(path.read_bytes()).program.execution_plan[0]
     assert [delegate.id for delegate in plan.delegates] == ["XnnpackBackend"]
     assert not plan.operators
+
+
+def test_xnnpack_runs_a_bfloat16_patch_embedding(tmp_path):
+    from executorch.exir._serialize._program import deserialize_pte_binary
+
+    path = tmp_path / "patch-embedding.pte"
+    model = PatchEmbedding(torch.bfloat16)
+    program = torch.export.export(model, (torch.rand(6, 3, 2, 4, 4),)).run_decompositions({})
+    ExecuTorchXNNPACKConfig().compile(program, path)
+    plan = deserialize_pte_binary(path.read_bytes()).program.execution_plan[0]
+    assert "XnnpackBackend" in [delegate.id for delegate in plan.delegates]
+    operators = {operator.name for operator in plan.operators}
+    assert not operators & {"aten::convolution", "aten::linear", "aten::addmm", "aten::mm"}
