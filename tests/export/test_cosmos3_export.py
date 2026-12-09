@@ -29,7 +29,7 @@ from diffusers import UniPCMultistepScheduler  # noqa: E402
 from lerobot.bundle.engine import BundleEngine  # noqa: E402
 from lerobot.bundle.manifest import NOISE, Bundle  # noqa: E402
 from lerobot.configs import PreTrainedConfig  # noqa: E402
-from lerobot.export.recipe import load_policy  # noqa: E402
+from lerobot.export.recipe import FLOAT32_TOLERANCE, load_policy  # noqa: E402
 from lerobot.policies.cosmos3.export_cosmos3 import (  # noqa: E402
     Cosmos3ExportRecipe,
     domain_projection,
@@ -113,6 +113,16 @@ def test_the_chain_plays_what_the_policy_plays(checkpoint):
     for _ in untouched.parts():
         pass
     np.testing.assert_array_equal(case.actions, untouched.test_case().actions)
+
+
+@pytest.mark.parametrize("tolerance", [None, 0.1])
+def test_float32_keeps_the_chain_against_the_policy_at_the_float32_default(checkpoint, tolerance):
+    cfg = recipe_config(checkpoint)
+    cfg.tolerance = tolerance
+    recipe = Cosmos3ExportRecipe.load(cfg)
+    # Only the compiled bundle allows for the canvas's rounding and for --tolerance.
+    assert recipe.tolerance == (Cosmos3ExportRecipe.float32_tolerance if tolerance is None else tolerance)
+    assert recipe.policy_tolerance == FLOAT32_TOLERANCE
 
 
 def test_the_held_domain_projection_matches_the_policy_for_that_domain():

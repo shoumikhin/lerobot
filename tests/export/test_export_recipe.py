@@ -1022,6 +1022,24 @@ def test_a_recipe_can_raise_the_bfloat16_tolerance(dtype, default, raised):
     assert DenoisingRecipe(policy, None, None, export_config()).tolerance == raised
 
 
+class RoundingRecipe(BareRecipe):
+    float32_tolerance = 1e-3
+
+
+@pytest.mark.parametrize(
+    ("dtype", "default", "raised"),
+    [
+        (torch.float32, FLOAT32_TOLERANCE, 1e-3),
+        (torch.bfloat16, BFLOAT16_TOLERANCE, BFLOAT16_TOLERANCE),
+    ],
+)
+def test_a_recipe_can_raise_the_float32_tolerance(dtype, default, raised):
+    policy = ACTPolicy(act_config()).to(dtype)
+
+    assert BareRecipe(policy, None, None, export_config()).tolerance == default
+    assert RoundingRecipe(policy, None, None, export_config()).tolerance == raised
+
+
 class _Scores(torch.nn.Module):
     """A bfloat16 layer, and the index of its largest output, which no rounding may change."""
 
