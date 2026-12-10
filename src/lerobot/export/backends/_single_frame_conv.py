@@ -43,14 +43,21 @@ def _zero_padding(node: Node) -> tuple[Node, tuple[int, ...]] | None:
 
 
 def _kernel(program: ExportedProgram, weight: Node) -> torch.Tensor | None:
-    """The values of `weight` when it is a weight of the program, cast as a decomposed autocast region casts it."""
+    """The values of `weight` when the program holds them, cast as a decomposed autocast region casts it.
+
+    The weights of a module that is not a submodule, such as FastWAM's video autoencoder, reach the program as
+    lifted tensor constants rather than parameters.
+    """
     dtype = None
     if weight.target == aten._to_copy.default and set(weight.kwargs) == {"dtype"}:
         weight, dtype = weight.args[0], weight.kwargs["dtype"]
-    name = program.graph_signature.inputs_to_parameters.get(weight.name)
-    if name is None:
+    signature = program.graph_signature
+    if weight.name in signature.inputs_to_parameters:
+        kernel = program.state_dict[signature.inputs_to_parameters[weight.name]]
+    elif weight.name in signature.inputs_to_lifted_tensor_constants:
+        kernel = program.constants[signature.inputs_to_lifted_tensor_constants[weight.name]]
+    else:
         return None
-    kernel = program.state_dict[name]
     return kernel if dtype is None else kernel.to(dtype)
 
 

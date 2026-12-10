@@ -38,6 +38,16 @@ class PaddedConv(nn.Module):
         return self.conv(x)
 
 
+class UnregisteredPaddedConv(nn.Module):
+    def __init__(self):
+        super().__init__()
+        # Not a submodule, so export lifts its weights as tensor constants.
+        object.__setattr__(self, "inner", PaddedConv(3, (2, 2, 1, 1, 2, 0)))
+
+    def forward(self, x):
+        return self.inner(x)
+
+
 @pytest.mark.parametrize(
     ("kernel_depth", "sides", "depth", "value", "rewrite"),
     [
@@ -166,6 +176,16 @@ def test_preserves_nonfinite_temporal_coefficient():
     torch.testing.assert_close(program.module()(x), model(x), equal_nan=True)
 
 
+def test_kernel_of_a_module_that_is_not_a_submodule():
+    model = UnregisteredPaddedConv()
+    x = torch.randn(1, 4, 1, 8, 8)
+    program = torch.export.export(model, (x,))
+    assert program.graph_signature.inputs_to_lifted_tensor_constants
+    lower_single_frame_convs(program)
+    assert not program.graph.find_nodes(op="call_function", target=torch.ops.aten.conv3d.default)
+    torch.testing.assert_close(program.module()(x), model(x))
+
+
 def test_input_supplied_kernel():
     class DynamicWeights(nn.Module):
         def forward(self, x, w):
@@ -182,8 +202,9 @@ def test_input_supplied_kernel():
     [
         (PaddedConv(3, (2, 2, 1, 1, 2, 0)), torch.rand(2, 4, 1, 12, 13)),
         (PatchEmbedding(), torch.rand(6, 3, 2, 4, 4)),
+        (UnregisteredPaddedConv(), torch.rand(2, 4, 1, 12, 13)),
     ],
-    ids=["causal", "patch_embedding"],
+    ids=["causal", "patch_embedding", "unregistered"],
 )
 def test_xnnpack_delegates_the_convolution(tmp_path, caplog, model, x):
     from executorch.exir._serialize._program import deserialize_pte_binary
