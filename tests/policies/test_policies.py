@@ -594,6 +594,33 @@ def test_diffusion_strict_load_rejects_both_names_of_a_unet_weight_in_two_shards
         policy_cls.from_pretrained(tmp_path, config=config, strict=True)
 
 
+@pytest.mark.skipif("diffusion" not in AVAILABLE_POLICIES, reason="needs diffusers")
+@pytest.mark.parametrize("mismatch", ["missing", "unexpected", "outside_the_model"])
+def test_diffusion_load_fails_when_a_model_weight_is_missing_or_unexpected(
+    dummy_dataset_metadata, tmp_path, mismatch
+):
+    config = _small_diffusion_config(dummy_dataset_metadata, compile_model=False)
+    policy_cls = get_policy_class("diffusion")
+    policy_cls(config).save_pretrained(tmp_path)
+    weights = load_file(tmp_path / SAFETENSORS_SINGLE_FILE)
+    # An image encoder weight, since the check covers the whole model and not only the U-Net.
+    key = next(key for key in weights if key.startswith("diffusion.rgb_encoder.") and key.endswith(".weight"))
+    if mismatch == "missing":
+        del weights[key]
+    elif mismatch == "unexpected":
+        weights[f"{key}_extra"] = weights[key].clone()
+    else:
+        # Older checkpoints still carry normalization buffers, which must keep loading.
+        weights["normalize_inputs.buffer_observation_state.mean"] = torch.zeros(2)
+    save_file(weights, tmp_path / SAFETENSORS_SINGLE_FILE)
+
+    if mismatch == "outside_the_model":
+        policy_cls.from_pretrained(tmp_path, config=config)
+    else:
+        with pytest.raises(RuntimeError, match="does not match DiffusionPolicy"):
+            policy_cls.from_pretrained(tmp_path, config=config)
+
+
 @pytest.mark.parametrize("multikey", [True, False])
 def test_multikey_construction(multikey: bool):
     """
