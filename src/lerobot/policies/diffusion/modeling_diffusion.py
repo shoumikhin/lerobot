@@ -96,7 +96,10 @@ class DiffusionPolicy(PreTrainedPolicy):
     def _load_checkpoint(
         cls, model: "DiffusionPolicy", checkpoint: SafetensorsCheckpoint, map_location: str, strict: bool
     ) -> "DiffusionPolicy":
-        """Load the weights, also from a checkpoint saved with the other `compile_model` setting."""
+        """Load the weights, also from a checkpoint saved with the other `compile_model` setting.
+
+        Fails even with `strict=False` when a model weight is missing or unexpected.
+        """
         # `torch.compile` adds `_orig_mod.` to the U-Net's names. They are renamed at load, not at save, so
         # the saved names stay the same for other LeRobot releases.
         unet, compiled = "diffusion.unet.", "diffusion.unet._orig_mod."
@@ -108,6 +111,14 @@ class DiffusionPolicy(PreTrainedPolicy):
             if renamed not in state_dict:
                 state_dict[renamed] = state_dict.pop(key)
         missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=strict)
+        # A model left with random weights still outputs actions, so a bad load would only show as a low score.
+        # Unexpected keys outside `diffusion.` follow `strict`: older checkpoints still carry normalization buffers.
+        unexpected_model_keys = [key for key in unexpected_keys if key.startswith("diffusion.")]
+        if missing_keys or unexpected_model_keys:
+            raise RuntimeError(
+                f"The checkpoint does not match {cls.__name__}: "
+                f"missing keys {missing_keys}, unexpected keys {unexpected_model_keys}"
+            )
         log_model_loading_keys(missing_keys, unexpected_keys)
         return model
 
