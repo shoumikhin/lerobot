@@ -187,6 +187,8 @@ class ExportInferenceEngine(InferenceEngine):
             if not present.any():
                 raise ValueError(f"The robot sends none of the policy's cameras, {self._optional_cameras}.")
             frame = {**self._blank_cameras, **frame, CAMERAS_PRESENT: present}
+        if missing := [name for name in self._frame_names if name not in frame]:
+            raise ValueError(f"The exported policy did not get {missing}. Check the robot and --rename_map.")
         if self._image_resize is not None:
             from .images import resize_images
 

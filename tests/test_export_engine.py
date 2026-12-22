@@ -431,6 +431,14 @@ def test_export_engine_applies_the_rename_map_to_the_robot_frame(tmp_path, monke
     np.testing.assert_array_equal(action, [1, 2, 3])
 
 
+def test_export_engine_names_the_inputs_it_did_not_get(tmp_path, cpu_export_engine):
+    """The rollout can start without an input that the policy needs, such as a camera, so the engine names it."""
+    write_export_folder(tmp_path, [[0, 1, 2], [0, 2, 4]])
+    engine = cpu_export_engine(tmp_path)
+    with pytest.raises(ValueError, match=r"did not get \['observation.state'\]"):
+        engine.get_action({"observation.images.wrist": np.zeros((2, 2, 3), np.uint8)})
+
+
 def test_export_engine_runs_the_programs_it_is_given(tmp_path, monkeypatch):
     """The benchmark runs a recipe's parts in PyTorch through the same engine and the same startup check."""
     import numpy as np
