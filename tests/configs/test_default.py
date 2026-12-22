@@ -14,7 +14,12 @@
 import draccus
 import pytest
 
+from lerobot.configs import JobConfig, default
 from lerobot.configs.default import DatasetConfig
+
+
+def test_job_config_is_still_importable_from_its_old_module():
+    assert default.JobConfig is JobConfig
 
 
 def test_dataset_config_valid():
