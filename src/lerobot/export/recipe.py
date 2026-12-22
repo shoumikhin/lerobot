@@ -1548,10 +1548,19 @@ def robot_features(
         for name, f in features.items()
         if name.startswith(f"{OBS_STR}.") and renames.get(name, name) in inputs
     }
-    missing = sorted(set(inputs) - optional - {renames.get(name, name) for name in kept})
+    missing = set(inputs) - optional - {renames.get(name, name) for name in kept}
+    # The statistics that training saved name its cameras, in older releases as the dataset does. A SmolVLA or pi0.5
+    # fine-tuned on fewer cameras than its base model had keeps the slots of the others.
+    normalizer = preprocessor.get_step(NormalizerProcessorStep)
+    trained = set(normalizer.stats or ()) if normalizer else set()
+    trained |= {renames.get(name, name) for name in trained}
+    cameras = {name for name, f in inputs.items() if f.type is FeatureType.VISUAL}
+    if cameras & trained and (untrained := sorted(missing & cameras - trained)):
+        logger.warning("The policy trained without %s, so the export leaves these cameras out.", untrained)
+        missing -= set(untrained)
     if missing:
         raise ValueError(
-            f"The dataset gives nothing the policy reads as {missing}, even after its preprocessor's renames "
+            f"The dataset gives nothing the policy reads as {sorted(missing)}, even after its preprocessor's renames "
             f"({renames}). The dataset has {sorted(features)}."
         )
     depth = sorted(name for name in kept if is_depth_map(metadata.features[name]))

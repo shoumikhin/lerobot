@@ -745,6 +745,38 @@ def test_recipe_does_not_ask_for_cameras_that_g05_can_do_without():
     assert list(robot_features(config, PolicyProcessorPipeline(steps=[]))) == [IMAGE, wrist]
 
 
+@pytest.mark.parametrize("saved", ["camera2", "wrist camera"])
+def test_recipe_leaves_out_the_cameras_that_training_lacked(caplog, saved):
+    wrist, spare, recorded, side = (
+        f"{OBS_IMAGES}.{name}" for name in ("camera2", "camera3", "wrist camera", "side")
+    )
+    config = act_config()
+    config.input_features = {
+        **{name: PolicyFeature(type=FeatureType.VISUAL, shape=(3, 32, 32)) for name in (IMAGE, wrist, spare)},
+        OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(3,)),
+    }
+    # Older releases saved the statistics under the dataset's names.
+    trained = (IMAGE, f"{OBS_IMAGES}.{saved}", side, OBS_STATE)
+    stats = {name: {"mean": np.zeros(3), "std": np.ones(3)} for name in trained}
+    preprocessor = PolicyProcessorPipeline(
+        steps=[
+            RenameObservationsProcessorStep(rename_map={recorded: wrist}),
+            NormalizerProcessorStep(features=config.input_features, norm_map={}, stats=stats),
+        ]
+    )
+    camera = {"dtype": "video", "shape": (32, 32, 3), "names": ["height", "width", "channels"]}
+    state = {"dtype": "float32", "shape": (3,), "names": None}
+    dataset = {IMAGE: camera, recorded: camera, side: camera, OBS_STATE: state}
+    features = robot_features(config, preprocessor, SimpleNamespace(features=dataset))
+    assert list(features) == [IMAGE, recorded, OBS_STATE]
+    assert f"The policy trained without ['{spare}']" in caplog.text
+    # Every other input is needed.
+    for name, read in ((recorded, wrist), (OBS_STATE, OBS_STATE)):
+        less = {key: value for key, value in dataset.items() if key != name}
+        with pytest.raises(ValueError, match=rf"gives nothing the policy reads as \['{read}'\]"):
+            robot_features(config, preprocessor, SimpleNamespace(features=less))
+
+
 def test_recipe_follows_renames_in_the_order_the_preprocessor_makes_them():
     from lerobot.export.recipe import preprocessor_renames
 
