@@ -464,6 +464,7 @@ def test_export_engine_refuses_a_task_its_tokenizer_fails_on():
 
 
 def test_export_engine_refuses_another_task_than_a_fixed_task_export(tmp_path, cpu_export_engine):
+    pytest.importorskip("datasets", reason="the rollout requires lerobot[dataset]")
     write_export_folder(tmp_path, [[0, 1, 2], [0, 2, 4]])
     info = json.loads((tmp_path / "export.json").read_text())
     (tmp_path / "export.json").write_text(json.dumps({**info, "task": "pick"}))
