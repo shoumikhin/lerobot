@@ -342,8 +342,6 @@ def test_torch_tensorrt_package_takes_host_arrays_and_returns_host_actions(tmp_p
 @pytest.fixture
 def cpu_export_engine(monkeypatch):
     """Builds an export engine around `fake_program`, on the CPU."""
-    from lerobot.inference.export import engine as export_engine
-
     monkeypatch.setattr(export_engine, "load_programs", lambda folder, info: {"model": fake_program})
     return lambda folder: export_engine.ExportInferenceEngine(folder, task="")
 
@@ -358,8 +356,6 @@ def test_export_dir_tells_an_exported_folder_from_a_checkpoint(tmp_path):
 
 
 def test_export_engine_plays_one_chunk_one_action_per_call(tmp_path, cpu_export_engine):
-    import numpy as np
-
     write_export_folder(tmp_path, [[0, 1, 2], [0, 2, 4]])
     engine = cpu_export_engine(tmp_path)
     frame = {"observation.state": np.array([1, 2, 3], dtype=np.float32)}
@@ -382,10 +378,6 @@ def test_export_engine_refuses_a_program_that_misses_its_test(tmp_path, cpu_expo
 
 @pytest.mark.parametrize("bad", ["nan", "shape"])
 def test_export_engine_refuses_nan_actions_and_a_wrong_shape(tmp_path, monkeypatch, bad):
-    import numpy as np
-
-    from lerobot.inference.export import engine as export_engine
-
     write_export_folder(tmp_path, [[0, 1, 2], [0, 2, 4]])
 
     def program(state):
@@ -401,8 +393,6 @@ def test_export_engine_refuses_nan_actions_and_a_wrong_shape(tmp_path, monkeypat
 
 @pytest.mark.parametrize("event", ["task", "reset"])
 def test_export_engine_drops_the_queued_chunk_on_a_task_change_or_reset(tmp_path, cpu_export_engine, event):
-    import numpy as np
-
     write_export_folder(tmp_path, [[0, 1, 2], [0, 2, 4]])
     engine = cpu_export_engine(tmp_path)
     frame = {"observation.state": np.array([1, 2, 3], dtype=np.float32)}
@@ -417,10 +407,6 @@ def test_export_engine_drops_the_queued_chunk_on_a_task_change_or_reset(tmp_path
 
 
 def test_export_engine_applies_the_rename_map_to_the_robot_frame(tmp_path, monkeypatch):
-    import numpy as np
-
-    from lerobot.inference.export import engine as export_engine
-
     write_export_folder(tmp_path, [[0, 1, 2], [0, 2, 4]])
     monkeypatch.setattr(export_engine, "load_programs", lambda folder, info: {"model": fake_program})
     engine = export_engine.ExportInferenceEngine(
@@ -442,10 +428,6 @@ def test_export_engine_names_the_inputs_it_did_not_get(tmp_path, cpu_export_engi
 
 def test_export_engine_runs_the_programs_it_is_given(tmp_path, monkeypatch):
     """The benchmark runs a recipe's parts in PyTorch through the same engine and the same startup check."""
-    import numpy as np
-
-    from lerobot.inference.export import engine as export_engine
-
     write_export_folder(tmp_path, [[0, 1, 2], [0, 2, 4]])
     monkeypatch.setattr(
         export_engine, "load_programs", lambda *args: pytest.fail("loaded the folder's programs")
@@ -459,10 +441,6 @@ def test_export_engine_runs_the_programs_it_is_given(tmp_path, monkeypatch):
 
 def test_export_engine_refuses_another_task_before_loading_the_programs(tmp_path, monkeypatch):
     """Loading a large chain takes long on a small board, so a wrong --task is refused first."""
-    import json
-
-    from lerobot.inference.export import engine as export_engine
-
     write_export_folder(tmp_path, [[0, 1, 2], [0, 2, 4]])
     info = json.loads((tmp_path / "export.json").read_text())
     (tmp_path / "export.json").write_text(json.dumps({**info, "task": "pick"}))
@@ -473,9 +451,6 @@ def test_export_engine_refuses_another_task_before_loading_the_programs(tmp_path
 
 def test_export_engine_refuses_a_task_its_tokenizer_fails_on():
     """A failing tokenizer refuses the task, so a planner's subtask is reported instead of ending its thread."""
-    from types import SimpleNamespace
-
-    from lerobot.inference.export import engine as export_engine
 
     def check(task):
         raise RuntimeError("Tokenizing the task failed: no tokenizer file")
@@ -489,18 +464,12 @@ def test_export_engine_refuses_a_task_its_tokenizer_fails_on():
 
 
 def test_export_engine_refuses_another_task_than_a_fixed_task_export(tmp_path, cpu_export_engine):
-    import json
-
-    import numpy as np
-
     write_export_folder(tmp_path, [[0, 1, 2], [0, 2, 4]])
     info = json.loads((tmp_path / "export.json").read_text())
     (tmp_path / "export.json").write_text(json.dumps({**info, "task": "pick"}))
 
     # Without --task, the rollout runs the task the folder was exported for.
     assert cpu_export_engine(tmp_path).task == "pick"
-
-    from lerobot.inference.export import engine as export_engine
 
     engine = export_engine.ExportInferenceEngine(tmp_path, task="pick")
     frame = {"observation.state": np.array([1, 2, 3], dtype=np.float32)}
@@ -524,8 +493,6 @@ def test_export_engine_refuses_another_task_than_a_fixed_task_export(tmp_path, c
 
 
 def test_export_engine_holds_the_robot_until_the_planner_replies(tmp_path, cpu_export_engine):
-    import numpy as np
-
     write_export_folder(tmp_path, [[0, 1, 2], [0, 2, 4]])
     engine = cpu_export_engine(tmp_path)
     engine.external_text = lambda obs, query, task: "pick up the cup"

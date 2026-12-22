@@ -448,7 +448,7 @@ def test_chained_engines_share_scratch_and_keep_the_cache_on_device(tmp_path, mo
     np.testing.assert_allclose(result, 1.0 * 0.75 * 0.5)
 
 
-def test_tensorrt_engine_refuses_an_input_of_another_shape(tmp_path, monkeypatch):
+def test_tensorrt_engine_refuses_an_input_of_another_shape():
     engine = export_tensorrt.TensorRTProgram.__new__(export_tensorrt.TensorRTProgram)
     engine._input_names = ["observation.images.wrist"]
     engine._input_shapes = [(1, 3, 480, 640)]

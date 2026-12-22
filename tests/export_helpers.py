@@ -22,7 +22,6 @@ import numpy as np
 def write_export_folder(folder: Path, expected_actions) -> None:
     import json
 
-    import numpy as np
     from safetensors.numpy import save_file
 
     frame = {"observation.state": np.arange(3, dtype=np.float32)}
