@@ -43,7 +43,7 @@ lerobot-info
 
 _An SO-101 arm hands over a candy, driven by a policy exported with ExecuTorch-TensorRT on a Jetson Orin Nano._
 
-This fork exports trained ACT, SmolVLA, pi0.5 and GR00T policies into compiled folders that `lerobot-rollout` runs on an NVIDIA Jetson, several times faster than PyTorch and in a fraction of its memory. See the [export guide](examples/export/README.md).
+This fork exports trained ACT, SmolVLA, pi0.5 and GR00T policies into compiled folders that `lerobot-rollout` runs on an NVIDIA Jetson, 1.6 to 6.4 times faster than PyTorch and in less memory. See the [export guide](examples/export/README.md).
 
 ## Robots & Control
 
