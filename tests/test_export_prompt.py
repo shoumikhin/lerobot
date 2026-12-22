@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 import torch
 
-from lerobot.inference.export.prompt import TaskPrompt
+from lerobot.inference.export.prompt import TaskPrompt, tokenize
 
 pytest.importorskip("tokenizers")
 
@@ -92,3 +92,15 @@ def test_a_tokenizer_that_splits_the_exported_task_otherwise_is_refused(folder):
     )
     with pytest.raises(RuntimeError, match="other tokens than the export did"):
         exported.token_ids("pick")
+
+
+def test_the_tokenizer_process_imports_from_where_the_rollout_does(tmp_path, monkeypatch):
+    """`tokenizers` may be on PYTHONPATH or in the user's site-packages, which `python -I` ignores."""
+    (tmp_path / "tokenizers.py").write_text(
+        "class Tokenizer:\n"
+        "    from_file = classmethod(lambda cls, path: cls())\n"
+        "    no_padding = no_truncation = lambda self: None\n"
+        "    encode = lambda self, text: type('Encoding', (), {'ids': [len(text)]})\n"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    assert tokenize(tmp_path / "tokenizer.json", ["pick", "place"]) == [[4], [5]]

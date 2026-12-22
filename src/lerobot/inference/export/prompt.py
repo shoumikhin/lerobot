@@ -49,7 +49,7 @@ print(json.dumps([tokenizer.encode(text).ids for text in json.load(sys.stdin)]))
 def tokenize(tokenizer_file: Path, texts: list[str]) -> list[list[int]]:
     """The token ids of each text, from a child process that loads `tokenizer_file`."""
     result = subprocess.run(  # nosec B603
-        [sys.executable, "-I", "-c", TOKENIZE, str(tokenizer_file)],
+        [sys.executable, "-P", "-c", TOKENIZE, str(tokenizer_file)],
         input=json.dumps(texts),
         capture_output=True,
         text=True,
