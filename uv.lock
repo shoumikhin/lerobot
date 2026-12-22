@@ -3246,6 +3246,7 @@ all = [
     { name = "sentencepiece" },
     { name = "teleop" },
     { name = "timm" },
+    { name = "tokenizers" },
     { name = "torchcodec", version = "0.11.1", source = { registry = "https://pypi.org/simple" }, marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'arm64' and sys_platform == 'linux') or sys_platform == 'win32'" },
     { name = "torchcodec", version = "0.11.1+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(platform_machine == 'AMD64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
     { name = "transformers" },
@@ -3354,10 +3355,18 @@ evo1 = [
     { name = "transformers" },
 ]
 export = [
+    { name = "av" },
     { name = "cuda-bindings", marker = "sys_platform != 'darwin'" },
+    { name = "datasets" },
+    { name = "jsonlines" },
     { name = "ml-dtypes" },
     { name = "onnx" },
     { name = "onnxscript" },
+    { name = "pandas" },
+    { name = "pyarrow" },
+    { name = "tokenizers" },
+    { name = "torchcodec", version = "0.11.1", source = { registry = "https://pypi.org/simple" }, marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'arm64' and sys_platform == 'linux') or sys_platform == 'win32'" },
+    { name = "torchcodec", version = "0.11.1+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(platform_machine == 'AMD64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 fastwam = [
     { name = "diffusers" },
@@ -3742,6 +3751,7 @@ requires-dist = [
     { name = "lerobot", extras = ["dataset"], marker = "extra == 'annotations'" },
     { name = "lerobot", extras = ["dataset"], marker = "extra == 'core-scripts'" },
     { name = "lerobot", extras = ["dataset"], marker = "extra == 'dataset-viz'" },
+    { name = "lerobot", extras = ["dataset"], marker = "extra == 'export'" },
     { name = "lerobot", extras = ["dataset"], marker = "extra == 'groot'" },
     { name = "lerobot", extras = ["dataset"], marker = "extra == 'hilserl'" },
     { name = "lerobot", extras = ["dataset"], marker = "extra == 'lancedb'" },
@@ -3933,6 +3943,7 @@ requires-dist = [
     { name = "teleop", marker = "extra == 'phone'", specifier = ">=0.1.0,<0.2.0" },
     { name = "termcolor", specifier = ">=2.4.0,<4.0.0" },
     { name = "timm", marker = "extra == 'timm-dep'", specifier = ">=1.0.0,<1.1.0" },
+    { name = "tokenizers", marker = "extra == 'export'", specifier = ">=0.22.0,<1.0.0" },
     { name = "torch", marker = "sys_platform != 'darwin'", specifier = ">=2.7,<2.16.0" },
     { name = "torch", marker = "sys_platform == 'darwin'", specifier = ">=2.7,<2.12.0" },
     { name = "torchcodec", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'dataset'", specifier = ">=0.3.0,<0.12.0" },

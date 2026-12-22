@@ -16,6 +16,7 @@
 
 import json
 import sys
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -536,3 +537,11 @@ def test_export_engine_holds_the_robot_until_the_planner_replies(tmp_path, cpu_e
     assert engine.dispatch_allowed()
     frame = {"observation.state": np.array([1, 2, 3], dtype=np.float32)}
     np.testing.assert_array_equal(engine.get_action(frame), [1, 2, 3])
+
+
+def test_the_export_extra_brings_the_dataset_code_and_tokenizers():
+    """The export scripts and lerobot-rollout import the dataset code, and a new task needs a tokenizer."""
+    pyproject = Path(__file__).parents[1] / "pyproject.toml"
+    extra = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["optional-dependencies"]["export"]
+    assert "lerobot[dataset]" in extra
+    assert any(requirement.startswith("tokenizers") for requirement in extra)
