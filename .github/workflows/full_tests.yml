@@ -124,6 +124,7 @@ jobs:
       HF_LEROBOT_HOME: /home/user_lerobot/.cache/huggingface/lerobot
       TORCH_HOME: /home/user_lerobot/.cache/torch
       TRITON_CACHE_DIR: /home/user_lerobot/.cache/triton
+      CUDA_HOME: /lerobot/.venv/lib/python3.12/site-packages/nvidia/cu13
       HF_USER_TOKEN: ${{ secrets.LEROBOT_HF_USER }}
       # Named per run, so runs sharing a host don't collide.
       TEST_IMAGE: lerobot-gpu:${{ github.run_id }}-${{ github.run_attempt }}
@@ -165,6 +166,15 @@ jobs:
         run: docker exec "$TEST_CONTAINER" pytest tests -vv --maxfail=10 -m gpu
       - name: Run end-to-end tests
         run: docker exec "$TEST_CONTAINER" make test-end-to-end
+      # Last, because ExecuTorch brings the PyTorch it pins. Its CUDA backend compiles kernels at export, with the compiler
+      # of `cuda-toolkit[nvcc]`: `nvidia-cuda-nvcc` alone lets the headers and the device front end move to a newer CUDA.
+      - name: Install ExecuTorch
+        run: docker exec "$TEST_CONTAINER" uv pip install --exclude-newer 2026-12-23 'executorch>=1.6.0,<1.7.0' torchvision 'cuda-toolkit[nvcc]==13.2.2'
+      # Every test of the CUDA backend skips when it cannot run, and a run of skips passes.
+      - name: Check that the CUDA backend can run
+        run: docker exec -e CUDA_HOME "$TEST_CONTAINER" python -c "from tests.export.backends import EXECUTORCH_CUDA; assert EXECUTORCH_CUDA"
+      - name: Run export tests on GPU
+        run: docker exec -e CUDA_HOME "$TEST_CONTAINER" pytest tests -vv --maxfail=10 -m "executorch and gpu"
       - name: Remove test container and image
         if: always()
         run: docker rm -f "$TEST_CONTAINER" && docker image rm -f "$TEST_IMAGE"

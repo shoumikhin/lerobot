@@ -129,3 +129,39 @@ jobs:
 
       - name: "Tier 4 — Test: viz"
         run: uv run pytest tests -vv --maxfail=10 -m viz
+
+  # This job runs the tests that need ExecuTorch (`-m executorch`), which export tiny policies with its XNNPACK backend.
+  # A job of its own, since it takes longer than all the tiers above. CONTRIBUTING.md lists the backends no job runs.
+  fast-export-tests:
+    permissions:
+      contents: read
+    name: Fast Export Tests
+    runs-on: ubuntu-latest
+    env:
+      # ExecuTorch is not in the lock and brings the PyTorch it pins: `uv run` must not put the lock's back.
+      UV_NO_SYNC: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          lfs: true
+
+      - name: Setup uv and Python
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990  # v8.3.2
+        with:
+          enable-cache: true
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # torchvision follows the PyTorch that ExecuTorch brings. No package newer than the date, as the lock would say.
+      - name: "Install: export"
+        run: |
+          uv sync --locked --extra test --extra pi --extra smolvla --extra groot --extra diffusion --extra export
+          uv pip install --exclude-newer 2026-12-23 'executorch>=1.6.0,<1.7.0' torchvision
+
+      # The export tests skip without ExecuTorch or its QNN bindings, and a run of skips passes.
+      - name: "Check: ExecuTorch"
+        run: uv run python -c "from tests.export.backends import EXECUTORCH_QNN; assert EXECUTORCH_QNN"
+
+      - name: "Test: export"
+        run: uv run pytest tests -vv --maxfail=10 -m executorch

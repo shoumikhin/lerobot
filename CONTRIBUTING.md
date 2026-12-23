@@ -85,6 +85,8 @@ pytest -sv tests -m dataset
 
 The GPU Tests CI only runs tests marked `gpu`. Every test under `tests/policies` and every `@require_cuda` test gets it automatically; mark any other test that uses CUDA with `@pytest.mark.gpu`.
 
+A test that needs ExecuTorch uses a skip mark from `tests/export/backends.py`, which also marks it `executorch`; mark any other one with `@pytest.mark.executorch`, or it fails when it skips. Do not skip a whole file with `pytest.importorskip("executorch")`, since its tests would run in no job: use `pytestmark = needs_executorch`. Fast Export Tests runs these tests with the XNNPACK backend, and GPU Tests runs them with the CUDA backend. No job runs the TensorRT, OpenVINO, QNN, VGF, Vulkan, Core ML or MLX backend yet, so test a change to one of them on a machine that has it.
+
 ## Submitting Issues & Pull Requests
 
 Use the templates for required fields and examples.

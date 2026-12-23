@@ -94,12 +94,24 @@ POLICY_TESTS = Path(__file__).parent / "policies"
 NEEDS_GPU_REASON = re.compile(r"cuda|gpu|accelerator", re.IGNORECASE)
 
 
+def _skips_for(item, reason: re.Pattern) -> bool:
+    return any(reason.search(mark.kwargs.get("reason", "")) for mark in item.iter_markers("skipif"))
+
+
 def _needs_gpu(item) -> bool:
     if item.path.is_relative_to(POLICY_TESTS) or getattr(
         getattr(item, "function", None), "requires_cuda", False
     ):
         return True
-    return any(NEEDS_GPU_REASON.search(mark.kwargs.get("reason", "")) for mark in item.iter_markers("skipif"))
+    return _skips_for(item, NEEDS_GPU_REASON)
+
+
+# Fast Export Tests and the end of GPU Tests install ExecuTorch and run the tests marked `executorch` (see
+# .github/workflows). The mark is added to tests whose skip mark names ExecuTorch; other tests that need it mark
+# themselves. An unmarked test that skips for lack of ExecuTorch fails instead, so it cannot silently miss both jobs.
+NEEDS_EXECUTORCH_REASON = re.compile(r"executorch", re.IGNORECASE)
+# The mark each kind of skip needs, so that a run-time skip without it fails.
+SKIP_MARKS = {"gpu": (NEEDS_GPU_REASON, "CUDA"), "executorch": (NEEDS_EXECUTORCH_REASON, "ExecuTorch")}
 
 
 def _write_libero_config(config) -> None:
@@ -130,6 +142,10 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "gpu: run by the GPU Tests job (added to policy tests and `require_cuda` tests)"
     )
+    config.addinivalue_line(
+        "markers",
+        "executorch: needs ExecuTorch, as Fast Export Tests installs it (added to tests skipped without it)",
+    )
     _write_libero_config(config)
 
 
@@ -140,19 +156,25 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.base)
         if _needs_gpu(item):
             item.add_marker(pytest.mark.gpu)
+        if _skips_for(item, NEEDS_EXECUTORCH_REASON):
+            item.add_marker(pytest.mark.executorch)
 
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
     outcome = yield
     report = outcome.get_result()
-    if report.skipped and isinstance(report.longrepr, tuple) and item.get_closest_marker("gpu") is None:
-        reason = report.longrepr[2]
-        if NEEDS_GPU_REASON.search(reason):
+    if not (report.skipped and isinstance(report.longrepr, tuple)):
+        return
+    reason = report.longrepr[2]
+    for mark, (pattern, what) in SKIP_MARKS.items():
+        if item.get_closest_marker(mark) is None and pattern.search(reason):
             report.outcome = "failed"
             report.longrepr = (
-                f"{item.nodeid} skips without CUDA ({reason}) but is not marked `gpu`: add `@pytest.mark.gpu`"
+                f"{item.nodeid} skips without {what} ({reason}) but is not marked `{mark}`: "
+                f"add `@pytest.mark.{mark}`"
             )
+            return
 
 
 def pytest_collection_finish():
