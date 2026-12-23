@@ -55,7 +55,9 @@ from lerobot.utils.constants import ACTION, OBS_STATE
 from .tiny_model import (
     FakeAutoencoder,
     FakeTextEncoder,
+    fake_bimanual_observation,
     fake_observation,
+    make_tiny_bimanual_policy,
     make_tiny_policy,
     tiny_lerobot_config,
     tiny_praxis_config,
@@ -701,6 +703,20 @@ def test_predict_action_chunk_takes_the_executed_frames_as_a_stack() -> None:
     bad = dict(stack, **{OBS_STATE: stack[OBS_STATE][:, :3]})
     with pytest.raises(ValueError, match="state of every frame"):
         chunked.predict_action_chunk(bad)
+
+
+@pytest.mark.parametrize(
+    ("make", "observe", "arms"),
+    [(make_tiny_policy, fake_observation, 1), (make_tiny_bimanual_policy, fake_bimanual_observation, 2)],
+    ids=["single_arm", "bimanual"],
+)
+def test_a_pose8_state_with_a_zero_quaternion_is_refused(make, observe, arms) -> None:
+    """Such as an observation that is still empty. Its commands would be NaN."""
+    observation = observe(0)
+    observation[OBS_STATE] = torch.ones(1, arms * PRAXIS_POSE_DIM)
+    observation[OBS_STATE][:, -5:-1] = 0
+    with pytest.raises(ValueError, match="zero quaternion"):
+        make().select_action(observation)
 
 
 def test_predict_action_chunk_drops_the_frames_of_the_padded_rows() -> None:

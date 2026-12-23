@@ -267,6 +267,8 @@ def _state_rows(batch: dict[str, Any], index: int, n_frames: int, n_arms: int = 
     values = rows.detach().float().cpu()
     if values.shape[-1] == droid:
         values = droid7_to_pose8(values)
+    elif not values.unflatten(-1, (n_arms, PRAXIS_POSE_DIM))[..., 3:7].any(dim=-1).all():
+        raise ValueError(f"{OBS_STATE} holds a pose8 with a zero quaternion, which is no rotation")
     return values.numpy().astype(np.float32)
 
 
