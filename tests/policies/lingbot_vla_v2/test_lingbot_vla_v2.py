@@ -22,6 +22,7 @@ import json
 import warnings
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -36,6 +37,24 @@ from tests.utils import skip_if_package_missing
 CAMERA = "observation.images.camera_top"
 WRIST = "observation.images.camera_wrist"
 CHUNK = 4
+
+
+HEAD = {"num_layers": 1, "num_heads": 2, "dim_head": 8, "ff_mult": 1, "num_backbone_tokens": 8, "dim_out": 16}
+# A tiny version of the distillation recipe in the published checkpoints.
+ALIGN_PARAMS = {
+    "mode": "query",
+    "num_task_tokens": 4,
+    "use_future_video": True,
+    "depth_loss_weight": 0.004,
+    "llm": {"dim_out": 64, "image_token_size": 2},
+    "depth": {**HEAD, "use_future_depth": True},
+    "video": {
+        **HEAD,
+        "share_future_depth_query": True,
+        "use_shared_future_task_proj": True,
+        "use_current_patch_loss": True,
+    },
+}
 
 
 def _slots(key: str, arm: list, effector: list) -> dict[str, SlotMapping]:
@@ -314,19 +333,32 @@ def test_export_with_cuda_graphs_leaves_the_policy_intact(tiny_backbone, graph):
             )
 
 
+def test_lerobot_export_writes_a_bundle_that_plays_the_policys_chunk(tiny_backbone, tmp_path):
+    """`lerobot-export` runs the vision tower on the image grid of the export's frames, here of two cameras,
+    and the bundle plays the chunk the policy predicts for another frame."""
+    from tests.export.torch_backend import export_in_this_process, play_beside_policy
+
+    meta = _ds_meta(7, (CAMERA, WRIST))
+    slots = _slot_kwargs(arm=[[0, 6]], effector=[[6, 7]])
+    cfg = _tiny_config(tiny_backbone, align_params=ALIGN_PARAMS, **slots)
+    policy = make_policy(cfg, ds_meta=meta).eval()
+    preprocessor, postprocessor = make_pre_post_processors(cfg, dataset_stats=meta.stats)
+    checkpoint = tmp_path / "checkpoint"
+    for obj in (policy, preprocessor, postprocessor):
+        obj.save_pretrained(checkpoint)
+    task = "pick up the cube"
+    bundle = export_in_this_process(checkpoint, tmp_path / "bundle", f"--task={task}")
+    actions, expected = play_beside_policy(bundle, policy, preprocessor, postprocessor, task)
+    np.testing.assert_allclose(actions, expected, rtol=0, atol=bundle.manifest.tolerance)
+
+
 def test_align_query_tokens(tiny_backbone, monkeypatch):
     """A tiny RoboTwin-style align recipe appends 2 x num_task_tokens query tokens to the prefix, and a
     training step on [current, future] frames adds the distillation losses (teachers stubbed: no download)."""
     import lerobot.policies.lingbot_vla_v2.modeling_lingbot_vla_v2 as modeling
 
-    head = {"num_layers": 1, "num_heads": 2, "dim_head": 8, "ff_mult": 1, "num_backbone_tokens": 8}
-    shared = {"share_future_depth_query": True, "use_shared_future_task_proj": True}
-    align = {"mode": "query", "num_task_tokens": 4, "use_future_video": True, "depth_loss_weight": 0.004}
-    align["llm"] = {"dim_out": 64, "image_token_size": 2}
-    align["depth"] = {**head, "dim_out": 16, "use_future_depth": True}
-    align["video"] = {**head, **shared, "dim_out": 16, "use_current_patch_loss": True}
     slots, meta = _slot_kwargs(arm=[[0, 6]], effector=[[6, 7]]), _ds_meta(7)
-    cfg = _tiny_config(tiny_backbone, align_params=align, **slots)
+    cfg = _tiny_config(tiny_backbone, align_params=ALIGN_PARAMS, **slots)
     policy = make_policy(cfg, ds_meta=meta)
     plain = make_policy(_tiny_config(tiny_backbone, **slots), ds_meta=meta)
     preprocessor, postprocessor = make_pre_post_processors(cfg, dataset_stats=meta.stats)
@@ -496,6 +528,11 @@ def test_sparse_moe_matches_per_token_reference():
 
     actual = experts._sparse_forward(weights, selected, hidden)
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+
+    # MLX's GPU scatter takes no int64, so the exported count of each expert's tokens must be int32.
+    program = torch.export.export(experts, (weights, selected, hidden), strict=False)
+    [count] = program.graph.find_nodes(op="call_function", target=torch.ops.aten.scatter_add_.default)
+    assert count.meta["val"].dtype is torch.int32
 
 
 @skip_if_package_missing("transformers")
