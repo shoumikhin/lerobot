@@ -41,6 +41,7 @@ from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_IMAGE, OBS_STATE
 from lerobot.utils.import_utils import is_package_available
 from tests.export import (
     tiny_multi_task_dit,
+    tiny_pi0_fast,
 )
 from tests.export.backends import BACKENDS as EXECUTORCH_BACKENDS, GPU_BACKENDS
 from tests.export.recipe_config import export_config
@@ -204,6 +205,17 @@ def _save(config, stats, path) -> None:
         processor.save_pretrained(path)
 
 
+def pi0_fast_checkpoint(path) -> None:
+    with pytest.MonkeyPatch.context() as patch:
+        tiny_pi0_fast.save_checkpoint(path, patch)
+
+
+def some_answers_hold_fast_tokens(policy: torch.nn.Module, bundle: Bundle, played: np.ndarray) -> None:
+    chunks = played.reshape(-1, policy.config.n_action_steps, played.shape[-1])
+    # Some chunks' answers hold FAST tokens, so the comparison covers the bundle's decoding too.
+    assert len({chunk.tobytes() for chunk in chunks if np.abs(chunk).max() > 0.1}) >= 2
+
+
 @dataclass
 class Checkpoint:
     """A tiny checkpoint that `save` writes into a folder, and how its bundle plays.
@@ -231,6 +243,8 @@ DIFFUSERS = pytest.mark.skipif(not is_package_available("diffusers"), reason="di
 TRANSFORMERS = pytest.mark.skipif(
     not is_package_available("transformers"), reason="transformers not installed"
 )
+# pi0-FAST decodes its actions with a discrete cosine transform from scipy.
+SCIPY = pytest.mark.skipif(not is_package_available("scipy"), reason="scipy not installed")
 # TD-MPC's image encoder needs a square image.
 TDMPC_CAMERA = {
     OBS_IMAGE: PolicyFeature(type=FeatureType.VISUAL, shape=(3, 64, 64)),
@@ -285,6 +299,14 @@ CHECKPOINTS = {
         lambda path: tdmpc_checkpoint(path, TDMPC_CAMERA, use_mpc=False),
         ("torch_test",),
         reset_at=TDMPC_RESET,
+    ),
+    "pi0_fast": Checkpoint(
+        pi0_fast_checkpoint,
+        ("torch_test",),
+        tiny=tiny_pi0_fast.use_tiny_pi0_fast,
+        programs=["actions", "prefill", "step"],
+        check=some_answers_hold_fast_tokens,
+        marks=(TRANSFORMERS, SCIPY),
     ),
 }
 

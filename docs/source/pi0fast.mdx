@@ -156,6 +156,18 @@ policy = PI0FastPolicy.from_pretrained("your-model-path", trust_remote_code=True
 actions = policy.predict_action_chunk(batch)
 ```
 
+## Export
+
+Export a trained π₀-FAST with [`lerobot-export`](./export). Add `--policy.trust_remote_code=true`, as for inference, and these settings if your checkpoint needs them:
+
+- `--policy.dtype=float32` for a checkpoint in bfloat16. In bfloat16, the compiled policy soon picks other tokens than the PyTorch one.
+- `--policy.temperature=0` and `--policy.use_kv_cache=true`, the defaults. The export takes greedy decoding with the KV cache only.
+- `--policy.validate_action_token_prefix=false` if the export stops because the answer does not start with `Action:`. Its test frame has random images, and a fine-tuned checkpoint can answer them with something else. The bundle then has no such check on the robot either. It decodes an answer that is not an action as the PyTorch policy does, often to zeros in normalized units, the middle of the training data.
+
+The bundle generates `max_decoding_steps` tokens for every chunk, and its decoding stops at the end of the answer, as the PyTorch policy does. It runs only the task of the export, because the task is part of the prompt that the program holds.
+
+The bundle holds the language model twice, for reading the prompt and for writing each token: about 26 GB for `lerobot/pi0fast-base`. On an NVIDIA GPU, `--weights_as_inputs=true` holds it once.
+
 ## Model Architecture
 
 π₀-FAST uses a PaliGemma-based architecture:
