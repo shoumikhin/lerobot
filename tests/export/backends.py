@@ -139,6 +139,22 @@ needs_executorch_qnn_compiler = pytest.mark.skipif(
 )
 
 
+# ExecuTorch asks the Vulkan driver for Arm's ML extensions, which their emulation layer adds on any Vulkan
+# device.
+EXECUTORCH_VGF = (
+    EXECUTORCH
+    and sys.platform == "linux"
+    and is_package_available("ai_ml_sdk_model_converter", "model_converter")
+    and _backend_runs("VgfBackend")
+)
+
+needs_executorch_vgf = pytest.mark.skipif(
+    not EXECUTORCH_VGF,
+    reason="needs ExecuTorch 1.6 and PyTorch 2.15 on Linux, with executorch[vgf] and a Vulkan device that "
+    f"has Arm's ML extensions or their emulation layer ({INSTALLED})",
+)
+
+
 needs_executorch_mlx = pytest.mark.skipif(
     not (EXECUTORCH and sys.platform == "darwin" and _backend_runs("MLXBackend")),
     reason=f"needs a Mac with Apple Silicon, ExecuTorch 1.6 and PyTorch 2.15 ({INSTALLED})",

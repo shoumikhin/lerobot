@@ -75,6 +75,7 @@ from tests.export.backends import (
     needs_executorch_openvino,
     needs_executorch_qnn_compiler,
     needs_executorch_tensorrt,
+    needs_executorch_vgf,
 )
 from tests.export.plugins import use_plugins
 from tests.export.tiny_act import IMAGE, save_checkpoint
@@ -1091,7 +1092,7 @@ def test_the_compile_step_removes_the_traced_part_before_the_backend_writes_its_
     assert traced == [False]
 
 
-@pytest.mark.parametrize("backend", ["executorch_coreml", "executorch_xnnpack"])
+@pytest.mark.parametrize("backend", ["executorch_coreml", "executorch_vgf", "executorch_xnnpack"])
 def test_only_a_backend_without_bfloat16_gets_a_bfloat16_part_in_float32(backend, tmp_path, monkeypatch):
     class Half(torch.nn.Module):
         def __init__(self):
@@ -1521,6 +1522,7 @@ def test_a_backend_is_refused_before_tracing_where_executorch_cannot_run_it(back
     config = ExportBackendConfig.get_choice_class(backend)()
     for module in config.runtime_imports:
         monkeypatch.setitem(sys.modules, module, SimpleNamespace())
+    monkeypatch.setitem(sys.modules, VGF_COMPILER, SimpleNamespace(VgfCompileSpec=_VGFCompileSpec))
     monkeypatch.setitem(sys.modules, "executorch.runtime", runtime)
     with pytest.raises(
         ValueError, match=f"cannot run {backend} programs on this machine: its {config.delegate}"
@@ -1615,6 +1617,7 @@ class _Attention(torch.nn.Module):
     "backend",
     [
         pytest.param("executorch_openvino", marks=needs_executorch_openvino),
+        pytest.param("executorch_vgf", marks=needs_executorch_vgf),
     ],
 )
 def test_a_program_holds_no_tensor_as_large_as_the_attention_weights(backend, tmp_path):
@@ -1674,6 +1677,74 @@ def test_executorch_qnn_says_why_the_qnn_libraries_do_not_load(monkeypatch):
 def supported_torch(monkeypatch):
     """A PyTorch the backends take, so a test reaches the refusal it checks with any PyTorch installed."""
     monkeypatch.setattr(torch, "__version__", "2.15.0")
+
+
+VGF_COMPILER = "executorch.backends.arm.vgf"
+
+
+class _VGFCompileSpec:
+    """Not ExecuTorch's VGF compile spec: its environment check runs Arm's model converter."""
+
+    def __init__(self, failure=None):
+        self.failure = failure
+
+    def validate_environment(self):
+        if self.failure:
+            raise RuntimeError(f"VGF environment validation failed: {self.failure}")
+
+
+@pytest.mark.usefixtures("supported_torch")
+def test_executorch_vgf_refuses_a_machine_that_fails_executorchs_check_of_its_compiler(monkeypatch):
+    from lerobot.export.backends.executorch_vgf import ExecuTorchVGFConfig
+
+    failed = SimpleNamespace(VgfCompileSpec=lambda: _VGFCompileSpec("[FAIL] MLSDK model converter"))
+    monkeypatch.setitem(sys.modules, VGF_COMPILER, failed)
+    with pytest.raises(ValueError, match="executorch_vgf cannot compile here.*model converter"):
+        ExecuTorchVGFConfig().check()
+
+
+@pytest.mark.parametrize(("bfloat16", "tosa_spec"), [(False, "TOSA-1.0+FP"), (True, "TOSA-1.0+FP+bf16")])
+def test_executorch_vgf_compiles_with_tosas_bf16_extension_only_when_asked(
+    bfloat16, tosa_spec, monkeypatch, tmp_path
+):
+    from lerobot.export.backends.executorch_vgf import ExecuTorchVGFConfig
+
+    specs = []
+
+    class VgfCompileSpec(_VGFCompileSpec):
+        def __init__(self, tosa_spec=None):
+            super().__init__()
+            self.tosa_spec = tosa_spec
+
+    def partitioner(compile_spec):
+        specs.append(compile_spec.tosa_spec)
+        raise RuntimeError("stopped after the compile spec")
+
+    compiler = SimpleNamespace(VgfCompileSpec=VgfCompileSpec, VgfPartitioner=partitioner)
+    monkeypatch.setitem(sys.modules, VGF_COMPILER, compiler)
+    config = ExecuTorchVGFConfig(bfloat16=bfloat16)
+    with pytest.raises(RuntimeError, match="stopped after the compile spec"):
+        config.compile(None, tmp_path / "model.pte")
+    assert specs == [tosa_spec]
+
+
+@needs_executorch_vgf
+def test_executorch_vgf_lowers_bfloat16_parts_when_asked(tmp_path):
+    from executorch.runtime import Runtime
+
+    from lerobot.export.backends.executorch_vgf import ExecuTorchVGFConfig
+
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 2)).bfloat16()
+    x = torch.randn(3, 4, dtype=torch.bfloat16)
+    path = tmp_path / "model.pte"
+    with torch.no_grad():
+        ExecuTorchVGFConfig(bfloat16=True).compile(torch.export.export(model, (x,)), path)
+        expected = model(x)
+    assert b"VgfBackend" in path.read_bytes()
+    (actual,) = Runtime.get().load_program(path).load_method("forward").execute([x])
+    # ExecuTorch's own tensor, since the tests load ExecuTorch as a bundle does (see conftest.py).
+    torch.testing.assert_close(torch.from_dlpack(actual), expected, rtol=2e-2, atol=2e-2)
 
 
 def test_export_writes_a_bundle_that_plays_like_pytorch_without_importing_torch(checkpoint, tmp_path):
