@@ -16,6 +16,7 @@
 
 from . import (
     executorch_cuda,
+    executorch_openvino,
     executorch_tensorrt,
     executorch_xnnpack,
 )

@@ -106,4 +106,15 @@ needs_executorch_tensorrt = pytest.mark.skipif(
     reason="needs a CUDA GPU, ExecuTorch 1.6 built with CUDA, Triton, Torch-TensorRT and "
     f"torch-tensorrt-executorch-runtime ({INSTALLED})",
 )
+# ExecuTorch for macOS has no OpenVINO backend.
+needs_executorch_openvino = pytest.mark.skipif(
+    not (
+        EXECUTORCH
+        and sys.platform != "darwin"
+        and is_package_available("openvino")
+        and is_package_available("nncf")
+    ),
+    reason="needs ExecuTorch 1.6 and PyTorch 2.15 off a Mac, and OpenVINO: pip install 'executorch[openvino]' nncf "
+    f"({INSTALLED})",
+)
 GPU_BACKENDS = ("executorch_cuda", "executorch_tensorrt")

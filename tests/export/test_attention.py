@@ -18,7 +18,7 @@ from torch import nn
 
 from lerobot.export.backends._attention import decompose_attention
 from lerobot.export.backends.executorch_xnnpack import ExecuTorchXNNPACKConfig
-from tests.export.backends import needs_executorch
+from tests.export.backends import needs_executorch, needs_executorch_openvino
 
 pytestmark = needs_executorch
 
@@ -248,3 +248,12 @@ def test_the_xnnpack_backend_stores_a_fixed_text_in_its_dtype(tmp_path, dtype, m
     # The program has the text and the folded result of the call that reads nothing else. XNNPACK stores a
     # float32 text twice, for the keys and the values, so bfloat16 folded into float32 takes 5 times its size.
     assert 2 * model.text.nbytes < path.stat().st_size < most * model.text.nbytes
+
+
+@needs_executorch_openvino
+def test_openvino_compiles_attention_with_a_mask_over_two_images(tmp_path):
+    from lerobot.export.backends.executorch_openvino import ExecuTorchOpenVINOConfig
+
+    model = VisionAttention(torch.ones(1, 1, 9, 9, dtype=torch.bool).tril(), "masked")
+    inputs = tuple(torch.randn(2, 9, 3, 8) for _ in range(3))
+    ExecuTorchOpenVINOConfig().compile(torch.export.export(model, inputs), tmp_path / "attention.pte")

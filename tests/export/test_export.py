@@ -72,6 +72,7 @@ from tests.export.backends import (
     GPU_BACKENDS,
     needs_executorch,
     needs_executorch_cuda,
+    needs_executorch_openvino,
     needs_executorch_tensorrt,
 )
 from tests.export.plugins import use_plugins
@@ -1595,6 +1596,26 @@ def test_a_backend_compiles_a_program_that_it_runs(backend, tmp_path):
     program = ExecuTorchProgram(path)
     (actual,) = program(x.numpy())
     np.testing.assert_allclose(program.to_numpy(actual), model(x).detach().numpy(), rtol=1e-5, atol=1e-5)
+
+
+class _Attention(torch.nn.Module):
+    def forward(self, x):
+        x = x.unflatten(-1, (4, 8)).transpose(1, 2)
+        return torch.nn.functional.scaled_dot_product_attention(x, x, x).transpose(1, 2).flatten(2)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("executorch_openvino", marks=needs_executorch_openvino),
+    ],
+)
+def test_a_program_holds_no_tensor_as_large_as_the_attention_weights(backend, tmp_path):
+    path = tmp_path / "model.pte"
+    program = torch.export.export(_Attention(), (torch.randn(1, 512, 32),))
+    ExportBackendConfig.get_choice_class(backend)().compile(program, path)
+    # 4 heads of 512 by 512 float32 weights are 4 MiB.
+    assert path.stat().st_size < 2**20
 
 
 @pytest.fixture
