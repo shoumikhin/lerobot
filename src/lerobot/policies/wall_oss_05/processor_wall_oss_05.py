@@ -119,9 +119,13 @@ class WallOSS05TokenizerStep(ProcessorStep):
         if image.dtype.is_floating_point:
             image = image.clamp(0, 1).mul(255).round()
         pil = Image.fromarray(image.to(torch.uint8).numpy())
-        width, height = pil.size
-        size = (448, int(448 * height / width)) if width > height else (int(448 * width / height), 448)
-        return pil.resize(size)
+        height, width = WallOSS05TokenizerStep._image_size(pil.height, pil.width)
+        return pil.resize((width, height))
+
+    @staticmethod
+    def _image_size(height: int, width: int) -> tuple[int, int]:
+        """The height and width a camera image is resized to: 448 pixels on its long side."""
+        return (int(448 * height / width), 448) if width > height else (448, int(448 * width / height))
 
     def _observation_prompt(self) -> str:
         prompt = "Observation:"

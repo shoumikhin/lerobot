@@ -65,6 +65,14 @@ RECIPES = {
         state=[-1.0, -0.96, 0.5],
         reads_task=True,
     ),
+    # Bins 0, 10 and 384: numbers of one, two and three digits, where the checked frames' take three each.
+    "wall_oss_05": Recipe(
+        "tests.policies.wall_oss_05.export_stand_in", state=[-1.0, -0.96, 0.5], reads_task=True
+    ),
+    # A camera the image processor resizes, which it does otherwise on float pixels than on the step's uint8.
+    "wall_oss_05_250x448": Recipe(
+        "tests.policies.wall_oss_05.export_stand_in", options={"camera": (250, 448)}, reads_task=True
+    ),
     "eo1": Recipe("tests.policies.eo1.export_stand_in", ("monkeypatch",), cuda=True),
     # Bins 0, 5 and 191: numbers of one, one and three digits, where the checked frames' take three each.
     "dm05": Recipe(
@@ -83,7 +91,7 @@ RECIPES = {
 # Usual camera sizes, which the policy's processor makes smaller or larger.
 RECIPES |= {
     f"{name}_resized": replace(RECIPES[name], options={"camera": camera})
-    for name, camera in {"eo1": (480, 640)}.items()
+    for name, camera in {"eo1": (480, 640), "wall_oss_05": (240, 320)}.items()
 }
 
 
@@ -153,6 +161,8 @@ def test_the_recipe_refuses_what_its_program_cannot_compute(request, name, chang
         pytest.param("dm05", "prompt", "writes another prompt", id="dm05-prompt"),
         pytest.param("dm05", "pixels", "pixel values differ", id="dm05-pixels"),
         pytest.param("fineart_vla", "prompt", "writes another prompt", id="fineart_vla-prompt"),
+        pytest.param("wall_oss_05", "prompt", "writes another prompt", id="wall_oss_05-prompt"),
+        pytest.param("wall_oss_05", "pixels", "pixel_values differ", id="wall_oss_05-pixels"),
     ],
 )
 def test_the_checks_refuse_another_prompt_or_other_pixels(request, monkeypatch, name, broken, error):

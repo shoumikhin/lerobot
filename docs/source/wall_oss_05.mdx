@@ -277,6 +277,12 @@ Do not evaluate the base checkpoint as though it were a task-specific policy.
 The canonical representation, normalization statistics, and task distribution
 must match the fine-tuned checkpoint.
 
+## Export
+
+Export a trained Wall-OSS-0.5 with [`lerobot-export`](./export). The policy scales
+the long side of each camera to 448 pixels. For an NVIDIA GPU, the short side must
+then be a multiple of 28, as it is for 640x480 and 1280x720.
+
 ## References
 
 - [Wall-OSS-0.5 project page](https://x2robot.com/en/research/68bc2cde8497d7f238dde690)
