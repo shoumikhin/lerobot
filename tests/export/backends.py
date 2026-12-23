@@ -117,4 +117,10 @@ needs_executorch_openvino = pytest.mark.skipif(
     reason="needs ExecuTorch 1.6 and PyTorch 2.15 off a Mac, and OpenVINO: pip install 'executorch[openvino]' nncf "
     f"({INSTALLED})",
 )
+
+
+needs_executorch_mlx = pytest.mark.skipif(
+    not (EXECUTORCH and sys.platform == "darwin" and _backend_runs("MLXBackend")),
+    reason=f"needs a Mac with Apple Silicon, ExecuTorch 1.6 and PyTorch 2.15 ({INSTALLED})",
+)
 GPU_BACKENDS = ("executorch_cuda", "executorch_tensorrt")
