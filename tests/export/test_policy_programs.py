@@ -56,6 +56,7 @@ class Recipe:
 
 
 RECIPES = {
+    "wall_x": Recipe("tests.policies.wall_x.export_stand_in", reads_task=True),
     "gaussian_actor": Recipe("tests.export.test_export_gaussian_actor", marks=(OLD_TORCH,)),
     "xvla": Recipe("tests.policies.xvla.test_xvla_export", ("tmp_path",), reads_task=True),
 }

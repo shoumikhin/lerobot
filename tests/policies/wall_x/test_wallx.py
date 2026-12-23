@@ -344,6 +344,31 @@ def test_text_prediction_takes_a_state_without_a_state_token():
     assert model.predict(predict_mode="text", **inputs, **state)["predict_output_text"] == text
 
 
+class _LoadedPolicyError(Exception):
+    pass
+
+
+def test_export_builds_the_vision_attention_on_sdpa(monkeypatch):
+    from lerobot.export import recipe as export_recipe
+    from lerobot.policies.wall_x.export_wall_x import WallXExportRecipe
+
+    def load_policy(cfg):
+        assert cfg.policy.vision_attn_implementation == "sdpa"
+        raise _LoadedPolicyError
+
+    monkeypatch.setattr(export_recipe, "load_policy", load_policy)
+    with pytest.raises(_LoadedPolicyError):
+        WallXExportRecipe.load(SimpleNamespace(policy=WallXConfig(device="cpu")))
+
+
+def test_only_the_diffusion_mode_exports():
+    from lerobot.policies.wall_x.export_wall_x import WallXExportRecipe
+
+    config = WallXConfig(device="cpu", prediction_mode="fast")
+    with pytest.raises(ValueError, match="Only WALL-X's diffusion mode can be exported"):
+        WallXExportRecipe.load(SimpleNamespace(policy=config))
+
+
 def _batch_with_actions_in_other_columns() -> dict[str, torch.Tensor]:
     batch = _diffusion_batch(3)
     # Right padding puts the second prompt's action tokens in other columns than the first prompt's.

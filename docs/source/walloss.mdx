@@ -176,6 +176,11 @@ Language training uses `policy.text_loss_weight` (default `0.01`),
 `policy.flow_loss_weight` (default `1.0`), and `policy.tokenizer_max_length`
 (default `768`). `policy.recipe_path` optionally replaces the built-in recipe.
 
+## Export
+
+Export a trained WALL-X with [`lerobot-export`](./export). Only the diffusion
+mode exports, the default `--policy.prediction_mode`.
+
 ## License
 
 This model follows the **Apache 2.0 License**, consistent with the original [WallX repository](https://github.com/X-Square-Robot/wall-x).
