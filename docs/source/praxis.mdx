@@ -659,6 +659,54 @@ are the only modules besides the counter that `full_training_modules` accepts) a
 trunk stays frozen; the praxis recipe's head-only warm-up steps and head learning-rate scale are not
 ported.
 
+## Export
+
+Export a Praxis-1 checkpoint with [`lerobot-export`](./export), then run the bundle:
+
+```bash
+lerobot-export --policy.path=runwayml/praxis-1-droid-lerobot --backend.type=executorch_tensorrt \
+  --task="put the marker in the cup" --output_dir=outputs/praxis_bundle
+lerobot-rollout --bundle.path=outputs/praxis_bundle --robot.type=<your robot> --fps=15 \
+  --return_to_initial_position=false
+```
+
+LeRobot has no robot class for the DROID arm, and a bundle does not run on the `sim` robot, so
+`<your robot>` is a [plugin](./integrate_hardware) of your own. Its state and its action are `x.pos`,
+`y.pos`, `z.pos`, `roll.pos`, `pitch.pos`, `yaw.pos` and `gripper.pos`, in this order. The move back to
+the start stays off: it changes these numbers in a straight line, so from a roll of -3.1 to 3.1 the wrist
+makes almost a full turn.
+
+The DROID checkpoint is the one compiled so far. The bimanual YAM one has run only as a tiny model in
+tests. Its config names 16:9 cameras, so give its export a dataset of the rig (`--dataset.repo_id`), whose
+views are 16:10. The SO-100 / SO-101 one does not export.
+
+The bundle takes one executed chunk as context and plays each chunk to its end, so keep the defaults
+`--policy.max_context_chunks=1` and `--policy.n_action_steps=24`. It runs the task of `--task` and those
+of `--known_tasks`, and refuses any other, because it does not hold the text encoder.
+
+With Torch-TensorRT 2.15.0, the version that fits LeRobot, add `--quantize=fp8` and a `--tolerance` if the GPU
+can compute in [FP8](./export#fp8-with---quantizefp8). That version lacks
+[pytorch/TensorRT#5021](https://github.com/pytorch/TensorRT/pull/5021), so without `--quantize` its bundle runs
+much slower, and the export warns about it.
+
+In bfloat16 the check lets the actions differ by 1.0 in [normalized units](./export#tolerance), which on the
+DROID rig is up to 20 cm and 57 degrees. So it finds only a badly broken bundle: try a new one slowly, and give a
+smaller `--tolerance` if yours passes it.
+
+These options make the bundle smaller or faster:
+
+- `--quantize=fp8` keeps the routed experts, nearly all the weights, in FP8, which nearly halves the GPU
+  memory. `--quantize=nvfp4` keeps them in NVFP4 (4 bits) and is made for Blackwell GPUs, such as the
+  Jetson Thor's. Both need [`--tolerance`](./export#tolerance), the largest difference from the PyTorch
+  policy's actions that you accept.
+- `--policy.action_steps` above `--policy.num_steps` gives the actions more Euler steps than the video,
+  without running the video towers again. With `--policy.num_steps=3 --policy.action_steps=8`, a chunk
+  takes less than half the time of 8 steps of both, though more than the checkpoint's own 2 steps.
+
+With ExecuTorch 1.6 the bundle loads PyTorch to copy its weights to the GPU. A newer ExecuTorch does not
+need it: see [Notes for each backend](./export#notes-for-each-backend). The
+[tracking issue](https://github.com/pytorch/executorch/issues/24353) has the results on each GPU.
+
 ## Known limits
 
 - Three rigs: the single-arm DROID checkpoint (`embodiment: single_arm`), the bimanual YAM one
