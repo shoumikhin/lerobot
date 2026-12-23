@@ -190,6 +190,12 @@ The first camera is the exterior/head view and the rest are wrist views.
 
 These are the defaults of `LingBotVAConfig`; override any of them via `--policy.<name>=...`.
 
+## Export
+
+Export a trained LingBot-VA with [`lerobot-export`](./export), except a RoboTwin one, whose camera layout it does not support. The bundle runs only the task of the export, because its programs hold the task's text.
+
+The bundle holds the transformer twice, for the video and for the actions: about 19 GB in bfloat16 and 38 GB in float32. On an NVIDIA GPU, `--weights_as_inputs=true` holds it once.
+
 ## Notes
 
 - **Attention backend:** inference uses the `torch` SDPA backend (always available). The

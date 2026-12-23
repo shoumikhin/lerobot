@@ -32,6 +32,7 @@ from lerobot.bundle.engine import BundleEngine
 from lerobot.bundle.manifest import NOISE, Bundle, ProgramRun
 from lerobot.configs import PreTrainedConfig
 from lerobot.configs.types import FeatureType, PolicyFeature
+from lerobot.export import FLOAT32_TOLERANCE
 from lerobot.export.recipe import ReplayDraws, frame_shapes
 from lerobot.inference.sync import SyncInferenceEngine
 from lerobot.policies import make_pre_post_processors
@@ -40,6 +41,7 @@ from lerobot.policies.factory import get_policy_class
 from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_IMAGE, OBS_STATE
 from lerobot.utils.import_utils import is_package_available
 from tests.export import (
+    tiny_lingbot_va,
     tiny_multi_task_dit,
     tiny_pi0_fast,
 )
@@ -216,6 +218,38 @@ def some_answers_hold_fast_tokens(policy: torch.nn.Module, bundle: Bundle, playe
     assert len({chunk.tobytes() for chunk in chunks if np.abs(chunk).max() > 0.1}) >= 2
 
 
+def lingbot_va_programs_hold_only_the_weights_they_run(
+    policy: torch.nn.Module, bundle: Bundle, played: np.ndarray
+) -> None:
+    policy._ensure_frozen_modules()
+    weight = policy.transformer.blocks[0].attn1.to_q.weight
+    parameters = [*policy.parameters(), *policy._vae.parameters()]
+    sizes, holders = {}, []
+    for name, files in bundle.manifest.programs.items():
+        program = torch.export.load(bundle.path / files.file)
+        weights = list(program.state_dict.values())
+        sizes[name] = sum(t.numel() for t in weights)
+        holders += [name for t in weights if t.shape == weight.shape and torch.equal(t, weight)]
+        # A tensor a program holds as a plain attribute is a constant, outside its state dict: none is a weight.
+        for t in program.constants.values():
+            assert not any(
+                isinstance(t, torch.Tensor) and t.shape == p.shape and torch.equal(t, p) for p in parameters
+            ), name
+    assert sorted(holders) == ["action_blocks", "video_blocks"]
+    blocks = policy.transformer.blocks
+    # Not the layers that make the keys and values of the text, which `text` holds.
+    unread = [layer for block in blocks for layer in (block.attn2.to_k, block.attn2.to_v, block.attn2.norm_k)]
+    read = sum(p.numel() for p in blocks.parameters()) - sum(
+        p.numel() for m in unread for p in m.parameters()
+    )
+    assert sizes["video_blocks"] == sizes["action_blocks"] == read
+    # The text's keys and values are constants of `text`, which `--weights_as_inputs` leaves in it.
+    assert sizes["text"] == 0
+    # The VAE's encoder, without its decoder.
+    encoder = sum(p.numel() for m in (policy._vae.encoder, policy._vae.quant_conv) for p in m.parameters())
+    assert sizes["encode_first"] == sizes["encode_start"] == sizes["encode_next"] == encoder
+
+
 @dataclass
 class Checkpoint:
     """A tiny checkpoint that `save` writes into a folder, and how its bundle plays.
@@ -307,6 +341,19 @@ CHECKPOINTS = {
         programs=["actions", "prefill", "step"],
         check=some_answers_hold_fast_tokens,
         marks=(TRANSFORMERS, SCIPY),
+    ),
+    # Past the KV cache's first eviction, then a reset and two more chunks.
+    "lingbot_va": Checkpoint(
+        tiny_lingbot_va.save_checkpoint,
+        # ExecuTorch takes minutes to compile its programs.
+        ("torch_test",),
+        task=tiny_lingbot_va.TASK,
+        # Its two layers do not amplify rounding, which its recipe's tolerance allows for.
+        args=(f"--tolerance={FLOAT32_TOLERANCE}",),
+        ticks=48,
+        reset_at=36,
+        check=lingbot_va_programs_hold_only_the_weights_they_run,
+        marks=(DIFFUSERS, TRANSFORMERS),
     ),
 }
 
