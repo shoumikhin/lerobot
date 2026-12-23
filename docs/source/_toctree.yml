@@ -125,6 +125,10 @@
 - sections:
   - local: inference
     title: Policy Deployment (lerobot-rollout)
+  - local: export
+    title: Compiled Policies (lerobot-export)
+  - local: extend_export
+    title: Add a policy or a backend to lerobot-export
   - local: remote_inference
     title: Remote Inference
   - local: rtc

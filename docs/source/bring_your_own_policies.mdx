@@ -31,12 +31,12 @@ from lerobot.optim import CosineDecayWithWarmupSchedulerConfig
 
 @PreTrainedConfig.register_subclass("my_policy")
 @dataclass
-class MyPolicyConfig(PreTrainedConfig):
+class MyConfig(PreTrainedConfig):
     """Configuration class for MyPolicy.
 
     Args:
         n_obs_steps: Number of observation steps to use as input
-        horizon: Action prediction horizon
+        chunk_size: Number of actions the policy predicts at once
         n_action_steps: Number of action steps to execute
         hidden_dim: Hidden dimension for the policy network
         # Add your policy-specific parameters here
@@ -44,7 +44,7 @@ class MyPolicyConfig(PreTrainedConfig):
 
     dtype: torch.dtype | None = torch.bfloat16
 
-    horizon: int = 50
+    chunk_size: int = 50
     n_action_steps: int = 50
     hidden_dim: int = 256
 
@@ -53,8 +53,8 @@ class MyPolicyConfig(PreTrainedConfig):
 
     def __post_init__(self):
         super().__post_init__()
-        if self.n_action_steps > self.horizon:
-            raise ValueError("n_action_steps cannot exceed horizon")
+        if self.n_action_steps > self.chunk_size:
+            raise ValueError("n_action_steps cannot exceed chunk_size")
 
     def validate_features(self) -> None:
         """Validate input/output feature compatibility.
@@ -86,14 +86,14 @@ class MyPolicyConfig(PreTrainedConfig):
     @property
     def action_delta_indices(self) -> list[int]:
         """Relative timestep offsets for the action chunk the dataset loader returns."""
-        return list(range(self.horizon))
+        return list(range(self.chunk_size))
 
     @property
     def reward_delta_indices(self) -> None:
         return None
 ```
 
-The string you pass to `@register_subclass` must match `MyPolicy.name` (next section) and is what users supply as `--policy.type` on the CLI. Default to `AdamW` from `lerobot.optim` for `get_optimizer_preset` unless you genuinely need otherwise. `PreTrainedConfig` already declares `dtype: torch.dtype | None`; to give your policy a default precision, redeclare it with a `torch.dtype` value (e.g. `dtype: torch.dtype | None = torch.bfloat16`).
+The string you pass to `@register_subclass` must match `MyPolicy.name` (next section) and is what users supply as `--policy.type` on the CLI. The class names go together too: LeRobot finds `MyPolicy` by the name of its config class, `MyConfig`. Default to `AdamW` from `lerobot.optim` for `get_optimizer_preset` unless you genuinely need otherwise. `PreTrainedConfig` already declares `dtype: torch.dtype | None`; to give your policy a default precision, redeclare it with a `torch.dtype` value (e.g. `dtype: torch.dtype | None = torch.bfloat16`).
 
 ### Policy class
 
@@ -107,13 +107,13 @@ from typing import Any
 
 from lerobot.policies import PreTrainedPolicy
 from lerobot.utils.constants import ACTION
-from .configuration_my_policy import MyPolicyConfig
+from .configuration_my_policy import MyConfig
 
 class MyPolicy(PreTrainedPolicy):
-    config_class = MyPolicyConfig  # must match the string in @register_subclass
+    config_class = MyConfig  # must match the string in @register_subclass
     name = "my_policy"
 
-    def __init__(self, config: MyPolicyConfig, dataset_stats: dict[str, Any] = None):
+    def __init__(self, config: MyConfig, dataset_stats: dict[str, Any] = None):
         super().__init__(config, dataset_stats)
         config.validate_features()  # not called automatically by the base class
         self.config = config
@@ -141,8 +141,8 @@ class MyPolicy(PreTrainedPolicy):
         Returns `(loss, output_dict)`. `output_dict` may be `None`; everything in it must be
         logging-friendly Python natives (no tensors with gradients).
 
-        `batch["pad.time.action"]` is a bool mask of shape (B, horizon) that marks
-        timesteps padded because the episode ended before `horizon` steps; you
+        `batch["pad.time.action"]` is a bool mask of shape (B, chunk_size) that marks
+        timesteps padded because the episode ended before `chunk_size` steps; you
         can exclude those from your loss.
         """
         actions = batch[ACTION]
@@ -163,6 +163,8 @@ The methods called by the train/eval loops:
 | `update() -> None` _(optional)_                                   | `lerobot-train`   | Called after each optimizer step _if defined_. Use for EMA, target nets, replay buffers (TDMPC uses this).                                                                                                                                                                                   |
 
 Batches are flat dictionaries keyed by the constants in [`lerobot.utils.constants`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/utils/constants.py): `OBS_STATE` (`observation.state.<motor>`), `OBS_IMAGES` (`observation.images.<camera>`), `OBS_LANGUAGE`, `ACTION`, etc. Reuse the constants — don't invent new prefixes.
+
+[`lerobot-export`](./export) compiles a policy like this as it is if it computes its chunk from the current frame alone. [Add a policy or a backend to lerobot-export](./extend_export) shows what the others need.
 
 If your model is large enough to warrant [sharded multi-GPU training](./multi_gpu_training#sharded-training-fsdp), also declare its FSDP wrap units — the repeated block classes sharding operates on:
 
@@ -422,12 +424,12 @@ except ImportError:
         "lerobot is not installed. Please install lerobot to use this policy package."
     )
 
-from .configuration_my_policy import MyPolicyConfig
+from .configuration_my_policy import MyConfig
 from .modeling_my_policy import MyPolicy
 from .processor_my_policy import make_my_policy_pre_post_processors
 
 __all__ = [
-    "MyPolicyConfig",
+    "MyConfig",
     "MyPolicy",
     "make_my_policy_pre_post_processors",
 ]
@@ -471,7 +473,7 @@ When your policy has stabilized and there's clear value in shipping it with the 
 ```
 src/lerobot/policies/my_policy/
 ├── __init__.py                    # re-exports config + modeling + processor factory
-├── configuration_my_policy.py     # MyPolicyConfig + @register_subclass
+├── configuration_my_policy.py     # MyConfig + @register_subclass
 ├── modeling_my_policy.py          # MyPolicy(PreTrainedPolicy)
 ├── processor_my_policy.py         # make_my_policy_pre_post_processors
 └── README.md                      # symlink → ../../../../docs/source/policy_my_policy_README.md
@@ -488,7 +490,7 @@ The file names are load-bearing: the factory does lazy imports by name, and the 
 
 Two places need to know about your policy. All by name.
 
-1. **`policies/__init__.py`** — re-export `MyPolicyConfig` and add it to `__all__`. This import is what registers your policy: `@PreTrainedConfig.register_subclass("my_policy")` runs, and from then on the factory resolves everything by convention. **Don't** re-export the modeling class; it loads lazily through the factory (so `import lerobot` stays fast).
+1. **`policies/__init__.py`** — re-export `MyConfig` and add it to `__all__`. This import is what registers your policy: `@PreTrainedConfig.register_subclass("my_policy")` runs, and from then on the factory resolves everything by convention. **Don't** re-export the modeling class; it loads lazily through the factory (so `import lerobot` stays fast).
 2. **`templates/lerobot_modelcard_template.md` and the root `README.md`** — the template is what the end-of-training publisher renders into the model card of every checkpoint trained with your policy: add a one-line description of your policy in the `model_name` branches, map it in `policy_docs` so cards link to your MDX guide, and optionally add an architecture image to `diagrams`. Then add your policy to the models table in the root `README.md`, under the right category, linking to your doc page.
 
 Mirror an existing policy that's structurally similar to yours; the diff is small.
@@ -561,7 +563,7 @@ If your policy is real-robot-only and no sim benchmark applies, swap the sim eva
 
 The general expectations are in [`CONTRIBUTING.md`](https://github.com/huggingface/lerobot/blob/main/CONTRIBUTING.md) and the [PR template](https://github.com/huggingface/lerobot/blob/main/.github/PULL_REQUEST_TEMPLATE.md). On top of those, reviewers will look for:
 
-- [ ] `MyPolicy` and `MyPolicyConfig` cover the surface above; `__init_subclass__` accepts the class.
+- [ ] `MyPolicy` and `MyConfig` cover the surface above; `__init_subclass__` accepts the class.
 - [ ] `policies/__init__.py` re-exports the config (this registers the policy; the factory resolves modeling/processor by naming convention).
 - [ ] `make_my_policy_pre_post_processors` follows the naming convention.
 - [ ] Optional deps live behind a `[project.optional-dependencies]` extra and the `TYPE_CHECKING + require_package` guard.

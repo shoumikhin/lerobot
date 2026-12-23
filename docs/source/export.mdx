@@ -1,0 +1,496 @@
+# Compiled Policies (lerobot-export)
+
+`lerobot-export` compiles a trained policy into a folder called a **bundle**. `lerobot-rollout` then runs the bundle on the robot in place of the checkpoint.
+
+A bundle is useful because:
+
+- **It is fast.** A compiler such as NVIDIA TensorRT tunes the policy's math for one chip.
+- **It leaves memory for the policy.** The robot's process runs the compiled programs and does not load PyTorch ([one exception](#notes-for-each-backend)).
+- **It fits small boards.** Large policies such as π₀ (pi0), π₀.₅ (pi0.5) and GR00T N1.7 are split into small programs, so an NVIDIA Jetson Orin Nano with 8 GB of memory can build and run them.
+- **It checks itself.** The bundle holds a test frame and the actions PyTorch computed for it. The export replays it, and `lerobot-rollout` replays it again before the robot moves.
+
+```
+             lerobot-export                  lerobot-rollout
+checkpoint ─────────────────> bundle folder ──────────────────> robot
+           (compile, check)                  (check, then run)
+```
+
+## Install
+
+On the computer that will run the policy, install LeRobot with its `export` extra, and ExecuTorch 1.6:
+
+```bash
+pip install 'lerobot[export]' 'executorch>=1.6.0,<1.7.0'
+```
+
+Add the extras of your policy and your robot, such as `lerobot[export,pi,feetech]`.
+
+ExecuTorch runs the compiled programs. It also brings PyTorch 2.15, which the export needs, and the compilers of most **backends**:
+
+| `--backend.type`      | Runs the policy on                                              | Install                                                                                                               |
+| --------------------- | --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `executorch_xnnpack`  | Arm and x86 CPUs                                                | The command above                                                                                                     |
+| `executorch_openvino` | Intel CPUs                                                      | The command above, with `'executorch[openvino]' nncf` added                                                           |
+| `executorch_mlx`      | Apple Silicon Macs (GPU, through MLX)                           | The command above                                                                                                     |
+| `executorch_coreml`   | Apple Silicon Macs (CPU, GPU or Neural Engine, through Core ML) | The command above, on Python 3.13 or older, see [Core ML](#core-ml)                                                   |
+| `executorch_cuda`     | NVIDIA GPUs, including Jetson, without TensorRT                 | The command above, on Linux, and `nvcc`, see [CUDA](#tensorrt-and-cuda)                                               |
+| `executorch_tensorrt` | NVIDIA GPUs, including Jetson                                   | `pip install 'lerobot[export]' 'torch_tensorrt[executorch]'` on Linux, and `nvcc`, see [TensorRT](#tensorrt-and-cuda) |
+| `executorch_qnn`      | Qualcomm Hexagon NPUs, simulated on an x86_64 Linux PC          | The command above, and Qualcomm's QNN SDK, see [QNN](#qualcomm-qnn)                                                   |
+| `executorch_vgf`      | Arm GPUs, or any Vulkan device through Arm's emulation layer    | The command above, with `'executorch[vgf]'` added, on Linux, see [VGF](#arm-vgf)                                      |
+| `executorch_vulkan`   | GPUs through Vulkan                                             | ExecuTorch built from source with Vulkan, see [Vulkan](#vulkan)                                                       |
+
+- ExecuTorch has packages for Linux (x86_64 and aarch64), Windows (x86_64) and Apple Silicon Macs with macOS 14 or newer.
+- A bundle for an NVIDIA GPU is made for the GPU model that builds it, so export on the same kind of board that will run the policy.
+- ExecuTorch 1.6 needs PyTorch installed, although running a bundle does not load it. Run a bundle in the environment that exported it, or in one installed the same way.
+
+## Quick start with ACT
+
+Steps 1 and 2 need no GPU and no robot. They take a public [ACT](./act) checkpoint from the Hub.
+
+### 1. Export
+
+```bash
+lerobot-export \
+    --policy.path=lerobot/act_aloha_sim_transfer_cube_human \
+    --backend.type=executorch_xnnpack
+```
+
+For a policy of your own, give the folder of its checkpoint, such as `--policy.path=outputs/train/act_so101/checkpoints/last/pretrained_model`.
+
+The export **traces** the policy: it runs it once and records every math operation. Then it **compiles** the recording for the backend, and **checks** the result against PyTorch. The log, shortened:
+
+```
+INFO ... Tracing model
+INFO ... [1/2] Compiling model with executorch_xnnpack
+INFO ... [2/2] Checking the bundle
+INFO ... Bundle test case: largest difference 4.16e-06 (tolerance 2e-05)
+INFO ... Wrote outputs/export/act_executorch_xnnpack in 137 s
+```
+
+A large policy can take long, most of all on a CPU.
+
+The bundle is a plain folder:
+
+```
+outputs/export/act_executorch_xnnpack/
+  export.json         the manifest: which programs to run, and how
+  model.pte           the compiled program
+  test.safetensors    a test frame and the actions PyTorch computed for it
+```
+
+A large policy has more files, such as its other programs and their weights. Keep the folder together when you copy it.
+
+### 2. Check the bundle (optional)
+
+If you exported on another machine, check the bundle on the robot's computer first. This loads the programs and replays the test frame. It does not touch the robot:
+
+```bash
+lerobot-check-bundle outputs/export/act_executorch_xnnpack
+```
+
+### 3. Run it on the robot
+
+Give the bundle as `--bundle.path` in place of `--policy.path`. The robot options are the same as for a checkpoint. The robot needs the cameras and joints the policy was trained with. The public checkpoint is for another robot, ALOHA, so this example is for an ACT of your own, trained on an SO-101 arm with one front camera:
+
+```bash
+lerobot-rollout \
+    --bundle.path=outputs/export/act_executorch_xnnpack \
+    --robot.type=so101_follower \
+    --robot.port=/dev/ttyACM0 \
+    --robot.cameras="{ front: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30}}" \
+    --duration=30
+```
+
+Before the robot connects, `lerobot-rollout` replays the test frame and compares the robot's cameras and joints with the policy's. It can check the order of the joints only when the checkpoint names them. Then the robot moves, as with any policy.
+
+### 4. Use an NVIDIA GPU
+
+On Linux with an NVIDIA GPU, or on a Jetson, export with TensorRT:
+
+```bash
+pip install 'lerobot[export]' 'torch_tensorrt[executorch]'
+lerobot-export \
+    --policy.path=lerobot/act_aloha_sim_transfer_cube_human \
+    --backend.type=executorch_tensorrt
+```
+
+This export also needs NVIDIA's compiler `nvcc`: see [TensorRT and CUDA](#tensorrt-and-cuda). The bundle is then in `outputs/export/act_executorch_tensorrt`. Steps 2 and 3 stay the same.
+
+## Supported policies and backends
+
+This table lists what was tested with TensorRT:
+
+- **Yes**: the policy ran through `lerobot-export`, and its bundle passed the built-in check against PyTorch. Some rows ran with random weights, so a **Yes** says nothing about how well a policy does its task.
+- **PyTorch fix**: it passed with a PyTorch that has [pytorch/pytorch#202925](https://github.com/pytorch/pytorch/pull/202925), a fix that PyTorch 2.16 has and 2.15.0 does not. An EVO1 trained with a frozen vision-language model (its stage 1, the default) needs it too.
+- **Too big**: the policy needs more memory to run than the board's 8 GB.
+
+| Policy           | Recipe                 | H100        | A100        | Jetson AGX Thor | Jetson Orin Nano |
+| ---------------- | ---------------------- | ----------- | ----------- | --------------- | ---------------- |
+| ACT              | default                | Yes         | Yes         | Yes             | Yes              |
+| pi0.5            | own (chain)            | Yes         | Yes         | Yes             | Yes              |
+| GR00T N1.7       | own (chain)            | Yes         | Yes         | Yes             | Yes              |
+| SmolVLA          | own (chain)            | Yes         | Yes         | Yes             | Yes              |
+| Diffusion Policy | own (past frames)      | Yes         | Yes         | Yes             | Yes              |
+| Multi-Task DiT   | own (past frames)      | Yes         | Yes         | Yes             | Yes              |
+| VQ-BeT           | own (past frames)      | Yes         | Yes         | Yes             | Yes              |
+| Gaussian actor   | own (one action)       | Yes         | Yes         | Yes             | Yes              |
+| TD-MPC           | own (planner)          | Yes         | Yes         | Yes             | Yes              |
+| X-VLA            | own (action units)     | Yes         | Yes         | Yes             | Yes              |
+| pi0              | own (chain)            | Yes         | Yes         | Yes             | Yes              |
+| EVO1             | own (8-bit images)     | Yes         | Yes         | Yes             | Yes              |
+| FastWAM          | default                | Yes         | Yes         | Yes             | Too big          |
+| LingBot-VLA v2   | own (vision grid)      | Yes         | Yes         | Yes             | Too big          |
+| FineART VLA      | own (state in prompt)  | Yes         | Yes         | Yes             | Too big          |
+| DM05             | own (state in prompt)  | Yes         | Yes         | Yes             | Too big          |
+| Wall-OSS 0.5     | own (state in prompt)  | Yes         | Yes         | Yes             | Too big          |
+| MolmoAct2        | own (state in prompt)  | PyTorch fix | PyTorch fix | PyTorch fix     | Too big          |
+| EO-1             | own (prompt made once) | Yes         | Yes         | Yes             | Too big          |
+| VLA-JEPA         | own (chain)            | Yes         | Yes         | Yes             | Yes              |
+| LaWAM            | own (chain)            | PyTorch fix | PyTorch fix | PyTorch fix     | PyTorch fix      |
+| WALL-X           | own (prompt made once) | Yes         | Yes         | Yes             | Too big          |
+| pi0-FAST         | own (chain)            | Yes         | Yes         | Yes             | Too big          |
+| FLUX3            | own (tolerance)        | Yes         | Yes         | Yes             | Too big          |
+| LingBot-VA       | own (caches)           | Yes         | Yes         | Yes             | Too big          |
+| G0.5             | own (chain)            | Yes         | Yes         | Yes             | Yes              |
+| Cosmos3          | own (solver steps)     | Yes         | Yes         | Yes             | Too big          |
+| Long-WAM         | own (past frames)      | Yes         | Yes         | Yes             | Too big          |
+| Praxis-1         | own (chain)            | Yes         | Yes         | Yes             | Too big          |
+| NAT VLA          | own (action tokens)    | Yes         | Yes         | Yes             | Yes              |
+
+The same policies also passed the check on these backends, except Praxis-1, and except NAT VLA with MLX, which was not tested:
+
+- CUDA on a data center GPU
+- XNNPACK on an x86 CPU, and most of them also on an Arm CPU
+- OpenVINO on an x86 CPU
+- MLX on an Apple Silicon Mac
+
+Core ML, QNN, VGF and Vulkan do not run every policy yet. Their tracking issues, below, say which.
+
+The results are from PyTorch 2.15 and ExecuTorch 1.6, which [Install](#install) sets up, and from newer builds of both. A policy that is not in the table was not tested with them.
+
+Some policies need a setting, or cameras of a certain size, for the export. The Export section of the policy's own page says so, or the error that the export stops with.
+
+The tracking issues have the newest results: the speed of every policy, which policies need a newer build than the released ones, and what blocks the rest: [TensorRT](https://github.com/pytorch/executorch/issues/24353), [CUDA](https://github.com/pytorch/executorch/issues/24684), [XNNPACK](https://github.com/pytorch/executorch/issues/24667), [OpenVINO](https://github.com/pytorch/executorch/issues/24325), [MLX and Core ML](https://github.com/pytorch/executorch/issues/24669), [QNN](https://github.com/pytorch/executorch/issues/24668), [Arm VGF](https://github.com/pytorch/executorch/issues/24697) and [Vulkan](https://github.com/pytorch/executorch/issues/24688).
+
+## Notes for each backend
+
+Running a bundle does not load PyTorch, with one exception. ExecuTorch 1.6 cannot pass a bfloat16 or float8 weight to a program on its own. A bundle that takes such weights as inputs (with `--weights_as_inputs`, or Praxis-1 on a GPU) loads PyTorch for that, and `lerobot-check-bundle` warns about it. A newer ExecuTorch does not need PyTorch here: it has [pytorch/executorch#24321](https://github.com/pytorch/executorch/pull/24321) and [pytorch/executorch#25098](https://github.com/pytorch/executorch/pull/25098).
+
+### TensorRT and CUDA
+
+- Both backends need the CUDA compiler `nvcc` on the machine that exports. `executorch_tensorrt` needs it for the operations that TensorRT does not take: ExecuTorch's CUDA backend compiles them, so the whole policy stays on the GPU. JetPack and the CUDA toolkit have `nvcc` in `/usr/local/cuda/bin`; add that folder to your `PATH`. Without them, install it from PyPI:
+
+  ```bash
+  pip install 'cuda-toolkit[nvcc]==13.2.*'
+  export CUDA_HOME=$(python -c "import os, nvidia; print(os.path.join(list(nvidia.__path__)[0], 'cu13'))")
+  export PATH=$CUDA_HOME/bin:$PATH
+  ```
+
+- A bundle records the GPU it was built on. It is refused on a GPU of another compute capability, and gives a warning on another model of the same one. A TensorRT program also loads only with the TensorRT version that built it.
+- ExecuTorch and PyTorch 2.15 for Linux on PyPI are built for CUDA 13.2. Torch-TensorRT must match your PyTorch: 2.15 works with PyTorch 2.15. Its `executorch` extra brings ExecuTorch and `torch-tensorrt-executorch-runtime`, which loads TensorRT programs without PyTorch, so do not install them separately.
+- `executorch_tensorrt` keeps files in the temporary directory while it builds a program. Point `TMPDIR` at a disk with free space of about twice the largest program, not at a `/tmp` in memory.
+- Without PyTorch, a program of the CUDA backend needs the system's OpenMP library, `libgomp.so.1`. Ubuntu and JetPack have it (the `libgomp1` package), but a slim container image may not.
+
+### Core ML
+
+- A policy with cameras does not export with ExecuTorch 1.6, because Core ML's converter does not take their 8-bit images. The fix, [pytorch/executorch#24317](https://github.com/pytorch/executorch/pull/24317), came after ExecuTorch 1.6.
+- The Neural Engine computes only in float16. To use it, export with `--backend.compute_units=cpu_and_ne`, `--backend.compute_precision=float16` and a larger `--tolerance`.
+
+### Qualcomm QNN
+
+`executorch_qnn` builds each program for one Snapdragon chip. Name the robot's own chip, such as `--backend.soc=QCS9100`: a program runs only on chips with the same Hexagon version. The bundle does not record the chip, so on another one it fails when QNN loads it. Chips older than Hexagon v69, such as the QCM6490, do not compute in float16 and are refused.
+
+Export on a Linux x86_64 PC, which checks the bundle on QNN's simulator of the chip. This command downloads Qualcomm's QNN SDK and the LLVM libraries it needs, and prints the SDK's folder:
+
+```bash
+python -m executorch.backends.qualcomm.scripts.download_qnn_sdk --install-sdk --print-sdk-path
+```
+
+Name both folders before you export or run a bundle there:
+
+```bash
+export QNN_SDK_ROOT=<the folder it printed>
+LLVM=~/.cache/executorch/qnn/libcxx-14.0.0/clang+llvm-14.0.0-x86_64-linux-gnu-ubuntu-18.04
+export LD_LIBRARY_PATH=$QNN_SDK_ROOT/lib/x86_64-linux-clang:$LLVM/lib/x86_64-unknown-linux-gnu:$LD_LIBRARY_PATH
+```
+
+The NPU computes in float16, so pass a larger `--tolerance`, such as `0.2`.
+
+To run a bundle on a Snapdragon board, `lerobot-rollout` needs an ExecuTorch built with QNN for the board's CPU, which PyPI does not have, and the SDK's libraries for that CPU and its NPU. That was not tested.
+
+### Arm VGF
+
+`executorch_vgf` programs run on an Arm GPU that has Arm's machine learning extensions for Vulkan. On any other Vulkan device, such as Mesa's lavapipe on a CPU, Arm's emulation layer adds them. `executorch[vgf]` installs that layer as the `emulation_layer` package in your Python environment. Set these before you export or run a bundle there:
+
+- `VK_ADD_LAYER_PATH`: the package's folder `deploy/share/vulkan/explicit_layer.d`.
+- `VK_INSTANCE_LAYERS=VK_LAYER_ML_Graph_Emulation:VK_LAYER_ML_Tensor_Emulation`.
+- `LD_LIBRARY_PATH`: add the package's folder `deploy/lib`.
+
+### Vulkan
+
+ExecuTorch's package on PyPI cannot run Vulkan programs. Build its `release/1.6` branch, the version LeRobot takes, from source:
+
+```bash
+CMAKE_ARGS="-DEXECUTORCH_BUILD_VULKAN=ON" ./install_executorch.sh
+```
+
+The build needs `glslc` from the Vulkan SDK on your `PATH`, and the submodules in `backends/vulkan/third-party`. The export also needs a Vulkan device, such as Mesa's lavapipe on a PC without a GPU.
+
+## Options
+
+### Options of the export
+
+`lerobot-export --backend.type=<backend> --help` lists all options of a backend. These matter most:
+
+| Flag                               | What it does                                                                                                                                                                                                                                                                                      |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--policy.path`                    | The checkpoint: a local folder or a Hub repository. `--policy.pretrained_revision` picks a Hub revision.                                                                                                                                                                                          |
+| `--policy.<setting>`               | Changes a setting of the policy for the export, such as `--policy.dtype=bfloat16` (see [Number types](#number-types)).                                                                                                                                                                            |
+| `--backend.type`                   | The backend, from the table in [Install](#install).                                                                                                                                                                                                                                               |
+| `--output_dir`                     | The folder of the bundle. It must not exist yet. Defaults to `outputs/export/<policy type>_<backend type>`.                                                                                                                                                                                       |
+| `--task`                           | The task, for a policy that reads one. See [Tasks](#tasks).                                                                                                                                                                                                                                       |
+| `--known_tasks`                    | More tasks that the bundle runs ready to use, such as `'["put the cup on the plate", "open the drawer"]'`. See [Tasks](#tasks).                                                                                                                                                                   |
+| `--max_task_tokens`                | For a bundle that runs any task: the longest task, in tokens. See [Tasks](#tasks).                                                                                                                                                                                                                |
+| `--dataset.repo_id`                | The dataset the policy was trained on. The export takes the robot's cameras, its state and the tasks from it. Give it for a policy with a one-channel camera: only the dataset says whether that is a depth camera, which a bundle cannot run. `--dataset.revision` picks a Hub revision.         |
+| `--dataset.root`                   | A local folder that holds the dataset, or with `--dataset.streaming=true` a bucket, `hf://buckets/OWNER/BUCKET`.                                                                                                                                                                                  |
+| `--tolerance`                      | The largest difference allowed between the bundle's actions and PyTorch's. See [Tolerance](#tolerance).                                                                                                                                                                                           |
+| `--quantize`                       | Computes in fewer bits: `fp8` with `executorch_tensorrt` (see [FP8](#fp8-with---quantizefp8)), or `fp8` and `nvfp4` for [Praxis-1](./praxis). Needs `--tolerance`.                                                                                                                                |
+| `--weights_as_inputs=true`         | Use it only when an export for an NVIDIA GPU runs out of memory. Each program then takes its weights as inputs, so the compiler has none to copy. The program can run slower, and needs more GPU memory. With XNNPACK it runs far too slowly for a robot. Not with a backend's `--quantize` mode. |
+| `--seed`                           | Seeds the random test frame. Defaults to `1000`.                                                                                                                                                                                                                                                  |
+| `--log_level`                      | `DEBUG` adds the logs of PyTorch, ExecuTorch and the compiler to the default, `INFO`.                                                                                                                                                                                                             |
+| `--config_path`                    | A YAML or JSON file that holds these options, such as `policy: {path: ...}`. Options on the command line override it.                                                                                                                                                                             |
+| `--backend.tf32`                   | TensorRT only: `false` keeps float32 math in float32, `true` lets it round to TF32. See [Number types](#number-types).                                                                                                                                                                            |
+| `--backend.optimization_level`     | TensorRT only: how hard it searches for fast kernels, 0 to 5. Defaults to TensorRT's own, 3. A lower level builds faster and with less memory, and may run slower.                                                                                                                                |
+| `--backend.compute_units`          | Core ML only: the hardware it may use, `all` (the default), `cpu_only`, `cpu_and_gpu` or `cpu_and_ne` (CPU and Neural Engine).                                                                                                                                                                    |
+| `--backend.compute_precision`      | Core ML and Vulkan: `float32` (the default) or `float16`, which needs a larger `--tolerance`.                                                                                                                                                                                                     |
+| `--backend.soc`                    | QNN only, required: the Snapdragon chip, such as `QCS9100` or `SM8650`. See [QNN](#qualcomm-qnn).                                                                                                                                                                                                 |
+| `--backend.bfloat16`               | VGF only: `true` computes a policy's bfloat16 parts in bfloat16, which not every GPU can. `false` (the default) computes them in float32.                                                                                                                                                         |
+| `--backend.discover_packages_path` | A package that adds a backend, such as your own. Only on the command line, not in the file of `--config_path`. See [Add a recipe or a backend](./extend_export).                                                                                                                                  |
+
+A checkpoint trained with a PEFT adapter, such as LoRA, is exported with the adapter merged into its base policy. For pi0, pi0.5, GR00T and LaWAM you merge it first: see [Troubleshooting](#troubleshooting).
+
+### Tolerance
+
+The export compares the bundle's actions for a random test frame with PyTorch's. If they differ by more than the tolerance, it writes nothing. The difference is in **normalized units**: robot units divided by the spread of that action in the training data, or by 2% of its average where the action hardly moved. So the same number means the same on every robot.
+
+A policy that does not normalize its actions has no such spread. The difference is then in the robot's own units, such as degrees, and the export says so: set `--tolerance` to what your task allows. X-VLA's positions and rotations get their units from its training loss.
+
+The default depends on the policy, and on the type of its numbers: 2e-05 for most policies in float32, more with TF32, and 0.075 to 1 for a policy with any 16-bit weights, such as SmolVLA. It is larger where rounding alone moves the policy's actions further. It still finds a broken program, but not a small error. The export's last lines name it. Raise it with `--tolerance` only if you know that the difference does not matter for your task.
+
+### Number types
+
+A bundle computes in the number type of its checkpoint, and `--policy.dtype` changes it for a policy that has this setting. ACT and Diffusion Policy ignore it: they stay in float32.
+
+- **float32** matches PyTorch most closely.
+- **bfloat16** makes a big policy, such as pi0, pi0.5 or GR00T, faster to export and to run on an NVIDIA GPU: add `--policy.dtype=bfloat16`. Prefer float32 with the other backends. They run the policy in PyTorch on the CPU during the export, and many CPUs are very slow in bfloat16. Core ML and Vulkan compute in float32 what the policy computes in bfloat16. QNN leaves it to the CPU, which is far too slow for a robot.
+- **TF32** is TensorRT's default for a float32 policy. It keeps 10 bits of precision in place of 23 in matrix products and convolutions, as PyTorch does with `--tf32=true`. An ACT ran 1.9 times faster with it on a Jetson Orin Nano. `--backend.tf32=false` turns it off. TD-MPC, pi0-FAST, LingBot-VLA v2 and Praxis-1 keep float32 by default, because rounding can change a choice they make, such as the next token. `--backend.tf32=true` turns it on for them too, if the export's check still passes.
+
+### Options of the run
+
+`lerobot-rollout --bundle.path=<folder> --help` lists them. If you keep them in a `--config_path` file, still give `--bundle.path` on the command line: in the file alone it does not select this mode.
+
+- Every 5 seconds the log shows the loop rate, how long the programs took and, on Linux, how much memory the process holds. `--status_interval_s` sets the interval, and 0 turns the log off.
+- If the policy computes an action that is NaN or infinite, the run stops before the motors get it.
+- At the end the robot returns to where it started, also after a program failed. `--return_to_initial_position=false` turns this off. After a failed command to the robot, it is not moved again.
+- A bundle runs the base strategy only, because recording, teleoperation, the planner and the other inference engines need PyTorch. So `--strategy.*`, `--dataset.*`, `--teleop.*`, `--inference.*`, `--planner`, `--interactive` and `--display_data` are refused. So are `--policy.*`, `--device` and `--use_torch_compile`, because a bundle runs as it was compiled.
+- Camera and robot plugins load as usual. For a package that you name with `--robot.discover_packages_path`, register the robot in the package itself, because its other modules are not imported. The Unitree G1 and the sim robot need PyTorch, so this mode does not have them.
+
+Download a bundle from the Hub before you run it, for example with `hf download <repo> --local-dir <folder>`. Run only bundles you trust, as you would any program: a bundle holds compiled code, and its manifest names Python modules to import. Do not start `python` inside a downloaded bundle's folder, because it can load modules from there.
+
+## Tasks
+
+A policy that reads a task, such as "pick up the cube", gets it at export. Give it with `--task="pick up the cube"`, or let the export take the first task of `--dataset.repo_id`. The policy decides whether the bundle can run other tasks later:
+
+| Policy                                                                   | Tasks its bundle runs                      | To change the task                         |
+| ------------------------------------------------------------------------ | ------------------------------------------ | ------------------------------------------ |
+| One that reads no task, such as ACT, Diffusion Policy, VQ-BeT and TD-MPC | None. Leave out `--task`.                  |                                            |
+| pi0.5, GR00T N1.7                                                        | Any task that fits in `--max_task_tokens`. | `lerobot-rollout --task`                   |
+| Praxis-1                                                                 | The tasks of `--task` and `--known_tasks`. | `lerobot-rollout --task`, with one of them |
+| Every other policy that reads a task, such as SmolVLA and pi0            | The one task of the export.                | Export again.                              |
+
+For pi0.5 and GR00T, the bundle keeps the dataset's tasks and those of `--known_tasks` ready to use. It turns a new task into **tokens** (word pieces) once. That needs the `tokenizers` package on the robot's computer: `pip install "tokenizers>=0.22"`. `--max_task_tokens` counts the task and the few words the policy adds around it. By default it is a little more than the longest task known at export.
+
+Praxis-1 reads its task through a large language model, which the bundle does not hold. So it runs only the tasks you give at export, and the dataset's tasks are not added.
+
+## Run a policy on a Jetson Orin Nano
+
+The Jetson Orin Nano has 8 GB of memory, shared by the CPU and the GPU. These policies export on the board with `executorch_tensorrt`, and run there. The other policies need more memory to run than the board has.
+
+| Policy                                                                                               | What its export needs                                                                                                                                                      |
+| ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ACT, Diffusion Policy, Gaussian actor, GR00T N1.7, Multi-Task DiT, SmolVLA, TD-MPC, VLA-JEPA, VQ-BeT | No option                                                                                                                                                                  |
+| G0.5, pi0, pi0.5, X-VLA                                                                              | `--policy.dtype=bfloat16`                                                                                                                                                  |
+| EVO1, LaWAM                                                                                          | `--backend.optimization_level=0`, which makes the bundle slower. LaWAM and a stage 1 EVO1 also need the PyTorch fix of [the table above](#supported-policies-and-backends) |
+| NAT VLA                                                                                              | A memory limit, so that a part of the export moves to swap: start it with `systemd-run --scope -p MemoryMax=4G -p MemorySwapMax=8G`                                        |
+
+### 1. Prepare the board
+
+- Use JetPack 7, NVIDIA's software for Jetson boards. It brings CUDA 13.
+- Install LeRobot with the extras of your policy, dataset and robot, such as `lerobot[pi,dataset,feetech]` for pi0.5 on an SO-101, and the `executorch_tensorrt` packages from [Install](#install).
+- Put the CUDA compiler on your `PATH`: `export PATH=/usr/local/cuda/bin:$PATH`.
+- Add about 8 GB of swap. An export needs more memory than its bundle, and those of X-VLA, NAT VLA, EVO1, VLA-JEPA, G0.5 and LaWAM fill the board's memory.
+
+### 2. Export on the board
+
+```bash
+lerobot-export \
+    --policy.path=<user>/<pi05_checkpoint> \
+    --policy.dtype=bfloat16 \
+    --backend.type=executorch_tensorrt \
+    --dataset.repo_id=<user>/<dataset> \
+    --task="pick up the cube"
+```
+
+Close other programs while it runs: at its peak an export uses most of the board's memory.
+
+### 3. Run
+
+```bash
+lerobot-rollout \
+    --bundle.path=outputs/export/pi05_executorch_tensorrt \
+    --robot.type=so101_follower \
+    --robot.port=/dev/ttyACM0 \
+    --robot.cameras="{ front: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30}}" \
+    --task="put the cube in the box" \
+    --duration=60
+```
+
+Use the camera names and sizes the policy was trained with. The task can be a new one (see [Tasks](#tasks)).
+
+### Results on the Orin Nano
+
+Measured with SO-101 checkpoints, on a first export and a run of 120 seconds. Memory is the whole board's, above what it used before the command.
+
+|                                               | pi0.5   | GR00T N1.7 |
+| --------------------------------------------- | ------- | ---------- |
+| Export time                                   | 565 s   | 893 s      |
+| Peak memory during export                     | 5.4 GiB | 4.7 GiB    |
+| Time per action chunk                         | 449 ms  | 196 ms     |
+| Memory while the robot runs                   | 4.7 GiB | 4.3 GiB    |
+| Largest action error per frame, mean          | 0.58°   | 0.67°      |
+| Same error for PyTorch in bfloat16, for scale | 0.41°   | 0.79°      |
+
+The error is the distance to the PyTorch policy in float32, on 50 dataset frames. It is close to the error PyTorch itself makes in bfloat16.
+
+## FP8 with `--quantize=fp8`
+
+GPUs with 8-bit float units (compute capability 8.9 or higher: Ada, Hopper, Blackwell, Jetson Thor) can run a policy's matrix products in FP8. The bundle gets smaller and faster, and its actions move by an amount that depends on the policy.
+
+```bash
+pip install "nvidia-modelopt>=0.48"
+lerobot-export --backend.type=executorch_tensorrt --policy.path=<checkpoint> \
+    --quantize=fp8 --tolerance=<largest difference you accept>
+```
+
+The check still compares the bundle with the policy before FP8, so `--tolerance` is required. Give the largest difference you accept, in normalized units (see [Tolerance](#tolerance)). NVIDIA Model Optimizer measures the range of the values on the export's random frames, not on your data. So check the bundle on real frames of your task before you rely on it. Model Optimizer 0.49 does not import with PyTorch 2.16 yet: [NVIDIA/Model-Optimizer#3409](https://github.com/NVIDIA/Model-Optimizer/pull/3409) fixes that.
+
+Measured on a Jetson AGX Thor with LIBERO checkpoints. The difference is between the normalized actions of the FP8 and the bfloat16 bundles, over 16 dataset frames of 16 episodes:
+
+| Policy     | Bundle, bfloat16 to FP8 | Per chunk, bfloat16 to FP8 | Difference, mean / max |
+| ---------- | ----------------------- | -------------------------- | ---------------------- |
+| GR00T N1.7 | 5.3 GiB to 3.3 GiB      | 57.0 ms to 37.5 ms         | 0.050 / 0.131          |
+| pi0.5      | 5.9 GiB to 3.8 GiB      | 72.9 ms to 49.6 ms         | 0.147 / 0.461          |
+
+GR00T stays close to its bfloat16 bundle. pi0.5 moves about 3 times as much, and on 2 of 15 other frames its gripper switched 1 step earlier or later. Try such a bundle on your robot before you rely on it.
+
+## Serve a bundle remotely
+
+A small robot computer can drive a policy that only a bigger computer can run. The bigger computer, such as a workstation with an NVIDIA GPU, runs the bundle and sends the actions over the network. Set up [remote inference](./remote_inference), and give the server the bundle's folder in place of a checkpoint:
+
+```bash
+lerobot-policy-server --config_path=server.yaml \
+    --model.repo_or_path=outputs/export/act_executorch_tensorrt
+```
+
+The robot's computer runs `lerobot-rollout --inference.type=remote`, as for a checkpoint.
+
+- The bundle must be on the server's disk. The server does not take a bundle from the Hub, because a bundle holds programs, not only weights.
+- The `features` and `action_feature` in `server.yaml` must have the bundle's names and sizes. Otherwise the server does not start, and names what differs.
+- The chunk length comes from the bundle. `model.device` is not used: the backend chose the device at export.
+- A bundle that takes other tasks runs the task of each observation, and its own when that is empty. The server refuses an observation whose task the bundle cannot run, and `lerobot-rollout` then ends the run with that message.
+
+A bundle runs as it was compiled, so the server refuses the [RTC](./rtc) modes, `execution.n_action_steps` and `language.enabled` with it. Serve the checkpoint if you need them. It also refuses a bundle that reads past frames, because the server sees one frame per chunk, and a bundle whose first chunks after a reset get their actions from another program, such as LingBot-VA's, because they may hold another number of actions. Run such a bundle with `lerobot-rollout --bundle.path`.
+
+## Troubleshooting
+
+**`outputs/export/... already exists. Pick another --output_dir.`**
+The export never overwrites a bundle. Delete the old folder, or pass `--output_dir`.
+
+**`The executorch_tensorrt backend needs PyTorch 2.15 or newer to export, but PyTorch 2.11.0 is installed.`**
+Install PyTorch 2.15 in this environment, with the command the message shows.
+
+**`The executorch_tensorrt backend could not import what it needs (...).`**, or at run time **`This bundle could not import ...`** or **`This bundle was exported with ..., which is not installed.`**
+The backend's packages are missing on this machine, or one of them does not load. Install them as shown in [Install](#install). If they are installed, the text in parentheses says what does not load, such as a shared library.
+
+**`ExecuTorch cannot run executorch_cuda programs on this machine: its CudaBackend is missing or finds no device.`**
+The export ends by running the bundle, so the machine that exports needs the hardware too. [Notes for each backend](#notes-for-each-backend) says what a backend needs.
+
+**`This bundle was exported with tensorrt 11.4.0.106, and this machine has 11.3.0.1. Its programs load only with tensorrt 11.4.0.106 ...`**
+Install the version the message names, or export the policy again on this machine.
+
+**`The compile-model step crashed with SIGKILL, so the bundle was not written.`**
+The system most likely ran out of memory. Close other programs and turn on swap. With TensorRT, try `--policy.dtype=bfloat16` and `--backend.optimization_level=0`, and add `--weights_as_inputs=true` if the export still does not fit.
+
+**`The exported policy does not reproduce its test case (... > 2e-05). Export it again on this device.`**
+The bundle's actions differ from PyTorch's by more than the tolerance. With TensorRT, this usually means that another GPU model built the bundle: export on the board that runs it. TD-MPC picks the best of many plans and NAT VLA the likeliest token, and rounding can make them pick another one when two are almost equal: export again with another `--seed`. If the export warned that one rounding step moves the actions on each of 8 random frames, give a larger `--tolerance`. See [Tolerance](#tolerance) before you raise it.
+
+**`The act policy's program computes actions 0.12 normalized units from the ones lerobot-rollout plays, more than ...`**
+The recorded policy already plays other actions in PyTorch, before any compiler runs, so a larger `--tolerance` is not the answer. The message names the common causes: a preprocessor step reads the frame in Python, the policy keeps a value from one chunk to the next, or a part leaves something out. Such a policy needs a change to its code, or a recipe of its own.
+
+**`The ... policy's select_action, which lerobot-rollout calls, plays actions ... normalized units from the chunks the program computes.`**
+A bundle plays the chunks of `predict_action_chunk`. Your policy's `select_action` changes them, for example with a filter or an average over chunks. Move that work into `predict_action_chunk`, or write a recipe.
+
+**`This act checkpoint cannot be exported: ...`**
+The policy uses a setting that its recipe does not export, such as temporal ensembling, and the message names it. Change the setting if your policy works without it.
+
+**`... is a PEFT adapter, and pi0.5's export reads each part's weights from the checkpoint's model.safetensors, which an adapter does not hold.`**
+Merge the adapter into its base policy, then export the merged folder:
+
+```python
+from lerobot.configs.policies import PreTrainedConfig
+from lerobot.policies.factory import load_pretrained_policy, make_pre_post_processors
+
+adapter, merged = "path/to/adapter", "path/to/merged"
+config = PreTrainedConfig.from_pretrained(adapter)
+load_pretrained_policy(config).merge_and_unload().save_pretrained(merged)
+for processor in make_pre_post_processors(config, pretrained_path=adapter):
+    processor.save_pretrained(merged)
+```
+
+**`The robot does not match the exported policy, which takes observation.images.front (480, 640, 3) (the robot gives None). The robot gives [...].`**
+The robot's cameras or joints differ from the ones the policy was trained with. Give the cameras the same names and sizes, or map the names with `--rename_map`, for example `--rename_map='{"observation.images.wrist": "observation.images.front"}'`.
+
+**`This exported policy runs only the task it was exported for, ...`**, **`This exported policy holds no tokenizer, so it runs only the tasks known at export, ...`** or **`The task ... is 40 tokens long, but this exported policy takes at most 32.`**
+Export again with the new `--task`, with the task in `--known_tasks`, or with a larger `--max_task_tokens`. [Tasks](#tasks) says which of them your policy has.
+
+## How it works
+
+An export pairs a recipe with a backend:
+
+- A **recipe** knows the policy. It cuts the policy into one or more **parts** and makes the test frame.
+- A **backend** knows the compiler. It turns each part into one program file.
+
+Any recipe goes with any backend. Whether a policy compiles depends on the compiler.
+
+Many policies have a recipe of their own. The others use the **default recipe**, which makes one program of everything `lerobot-rollout` does for a chunk of actions: it converts the camera images, runs the saved preprocessor, the policy, and the saved postprocessor. It fits a policy that predicts its chunk from the current frame. If the policy draws random numbers, the bundle draws them in its place. For another policy the export stops and says why.
+
+The recipe of a big policy makes a **chain** of small programs, which pass their values to each other in the GPU's memory. This is pi0.5:
+
+```
+embed                 cameras, state, task          -> the prompt, as vectors
+language_model_0..k   a few language model layers   -> what those layers remember about the prompt
+step (x10)            that memory, noisy actions    -> less noisy actions
+actions               clean actions                 -> actions in robot units
+```
+
+The export builds one part at a time, each in a process of its own, so a small board never has to hold the whole policy.
+
+The policy is checked more than once:
+
+1. At export, the recorded parts are compared with the whole policy in PyTorch. On a small board that cannot hold both, the export skips this and logs it.
+2. At the end of the export, the finished bundle replays the test frame in a new process.
+3. Before the robot connects, `lerobot-rollout` checks the GPU, the versions of the runtime, the robot's cameras and joints, also their order when the checkpoint names them, and replays the test frame again.
+
+The manifest, `export.json`, holds what `lerobot-rollout` needs to know: the programs and the order they run in, the values they pass to each other, the task, the tolerance, the GPU, and the versions of the runtime and of LeRobot. You do not edit it. A LeRobot that cannot read a manifest refuses the bundle, and says to upgrade LeRobot or to export again.
+
+[Add a recipe or a backend](./extend_export) shows how to add a recipe for a new policy, or a backend for another compiler.

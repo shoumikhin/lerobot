@@ -1,0 +1,269 @@
+# Add a policy or a backend to lerobot-export
+
+[`lerobot-export`](./export) compiles a trained policy into a bundle, the folder that `lerobot-rollout` runs on the robot. 2 kinds of classes do the work:
+
+- A **recipe** knows one kind of policy. It cuts the policy into **parts**, and makes the test case that the bundle is checked with.
+- A **backend** knows one compiler. It turns each part into one program file.
+
+Any recipe goes with any backend. A part can also carry settings for one backend (`compile_options`), to make it faster or to avoid a bug of that compiler. Both classes can live in LeRobot or in a package of your own.
+
+## Try your policy first
+
+Try your policy without a recipe of its own first. The default recipe, `ActionChunkRecipe`, makes one program of all that `lerobot-rollout` does for one chunk of actions: the saved preprocessor, `predict_action_chunk` and the saved postprocessor. It fits a policy that computes its chunk from the current frame (the robot's images and state). If the policy draws random numbers, such as a starting noise, the program takes them as its input `noise`, and the bundle draws them. If the policy seeds the same noise for every chunk, the program holds it. Before it compiles anything, the export runs your policy on random frames, and stops with the reason if the policy does not fit.
+
+```bash
+lerobot-export --policy.path=my_checkpoint --backend.type=executorch_xnnpack --output_dir=my_bundle
+lerobot-check-bundle my_bundle
+```
+
+`executorch_xnnpack` runs on x86 and Arm CPUs, so it is a good first backend. The last lines of the export, and the second command, say how far the bundle is from PyTorch: `Bundle test case: largest difference 2.38e-07 (tolerance 2e-05)`.
+
+## Write a recipe
+
+Write a recipe when the export refuses your policy, or when you want several programs in place of one. A recipe is a class in `export_<type>.py`, beside your policy's `configuration_<type>.py` (see [Adding a Policy](./bring_your_own_policies)). Its name is the name of the config class with `ExportRecipe` in place of `Config`: `MyConfig` gets `MyExportRecipe`. `lerobot-export` finds it by that name.
+
+Start from the class that fits your policy, and write only what it cannot know:
+
+| Your policy                                                     | Start from            | Write                                                  | Example in LeRobot |
+| --------------------------------------------------------------- | --------------------- | ------------------------------------------------------ | ------------------ |
+| has a preprocessor step that reads the frame in Python or NumPy | `ActionChunkRecipe`   | `program_preprocessor()`                               | `fineart_vla`      |
+| predicts its actions with a method of its own                   | `ActionChunkRecipe`   | `predict_chunk()`, `execution_steps()`                 | `gaussian_actor`   |
+| has code that PyTorch cannot trace                              | `ActionChunkRecipe`   | `program_chunk()`, the same chunk computed another way | `nat_vla`          |
+| should be several programs, such as a denoising loop            | `ActionChunkRecipe`   | `parts()`                                              | `smolvla`          |
+| keeps a value from one chunk to the next                        | `StatefulChunkRecipe` | `modules()`, `plan()`                                  | `tdmpc`            |
+| has a Qwen vision tower                                         | `VisionGridRecipe`    | `vision_tower()`                                       | `wall_x`           |
+| reads its last `n_obs_steps` frames                             | `HistoryChunkRecipe`  | `program_chunk()`, the chunk from the last frames      | `vqbet`            |
+| reads them, and denoises with one network                       | `DenoisingRecipe`     | `encoder()`, `network()`, `schedule()`                 | `diffusion`        |
+
+GR00T, pi0 and pi0.5 load one part at a time, because the whole policy does not fit on a small board. The bundles of GR00T and pi0.5 take any task. All three start from `ChainRecipe`, whose methods may still change.
+
+`HistoryChunkRecipe` and `DenoisingRecipe` are in `lerobot.policies.common.export_history` and `lerobot.policies.common.export_denoising`. The other names on this page come from `lerobot.export` and `lerobot.bundle`.
+
+Each example below is the whole file `export_my_policy.py` of a small policy, `my_policy`.
+
+### Change one step
+
+This `my_policy` has a preprocessor step, `StateBins`, that gives each number of the state one of 256 bins with `np.digitize`. A program cannot hold NumPy code, so the default recipe stops with `.numpy() is not supported for tensor subclasses`. The recipe gives the program the same step in PyTorch:
+
+```python
+import torch
+
+from lerobot.export import ActionChunkRecipe
+
+from .processor_my_policy import EDGES, StateBins
+
+
+class TensorStateBins(StateBins):
+    def observation(self, observation):
+        state = observation["observation.state"]
+        edges = torch.tensor(EDGES, dtype=state.dtype, device=state.device)
+        return {**observation, "observation.state_bins": (state[..., None] >= edges).sum(-1)}
+
+
+class MyExportRecipe(ActionChunkRecipe):
+    def program_preprocessor(self):
+        return self.with_step(StateBins, lambda step: TensorStateBins())
+```
+
+Only the program runs `TensorStateBins`. The export still compares it with the policy and its saved steps, on random frames.
+
+### Several programs
+
+This `my_policy` encodes the frame once, then moves a noise 5 times: `x = x - denoiser(memory, x, time) / 5`. One program would hold the code of the denoiser 5 times. In a chain, `step` is one small program that runs 5 times:
+
+```python
+import numpy as np
+from torch import nn
+
+from lerobot.bundle import ProgramRun
+from lerobot.export import ActionChunkRecipe, ChunkActions, repeated_runs
+
+
+class Encode(nn.Module):
+    def __init__(self, batch, encoder):
+        super().__init__()
+        self.batch, self.encoder = batch, encoder
+
+    def forward(self, *frame):
+        return self.encoder(self.batch(*frame))
+
+
+class Step(nn.Module):
+    def __init__(self, denoiser, num_steps):
+        super().__init__()
+        self.denoiser, self.num_steps = denoiser, num_steps
+
+    def forward(self, memory, x, time):
+        return x - self.denoiser(memory, x[None], time)[0] / self.num_steps
+
+
+class MyExportRecipe(ActionChunkRecipe):
+    def parts(self):
+        config, model = self.policy.config, self.policy.model
+        encode = Encode(self.frame_batch(self.preprocessor), model.encoder)
+        step = Step(model.denoiser, config.num_steps)
+        actions = ChunkActions(self.postprocessor, self.execution_steps(), config.action_feature.shape[0])
+        times = [{"time": np.array([1 - i / config.num_steps], np.float32)} for i in range(config.num_steps)]
+        steps, constants = repeated_runs("step", ["memory", "x", "time"], ["x"], times, start={"x": "noise"})
+        runs = [
+            ProgramRun("encode", [*self.features], ["memory"]),
+            *steps,
+            ProgramRun("actions", ["x"], ["action"]),
+        ]
+        return self.chain_parts({"encode": encode, "step": step, "actions": actions}, runs, constants)
+```
+
+- `frame_batch` gives the module that turns the robot's frame into the batch your policy reads. The first part starts with it.
+- A `ProgramRun` has the name of the part it runs, and the names of its inputs and outputs. It reads the keys of the frame, `noise`, the constants, and what earlier runs wrote. The last run writes `action`.
+- `repeated_runs` writes the runs of a loop. Run `i` reads its own constant, `time_i`, and the first run reads `noise` as its `x`.
+- `chain_parts` runs the chain in PyTorch on 2 random frames, and compares it with the policy.
+- Give a module only the layers it runs. A traced program keeps every weight of its module, used or not.
+
+### Past frames, and values kept between chunks
+
+`lerobot-rollout` calls `select_action` at every control tick, but a bundle runs its programs once per chunk. This `my_policy` is recurrent: each frame moves its state, and every 4th tick it computes a chunk from the state. So its program needs the frames since the last chunk (`history`), and the state after the last chunk (`carry`). After a reset there is one frame and no state yet, so the first chunk runs another program (`first_runs`):
+
+```python
+import numpy as np
+from torch import nn
+
+from lerobot.bundle import ProgramRun
+from lerobot.export import RunPlan, StatefulChunkRecipe
+
+
+class Chunk(nn.Module):
+    """Moves the state with the last `ticks` frames, oldest first, then computes a chunk."""
+
+    def __init__(self, recipe, ticks):
+        super().__init__()
+        self.batch = recipe.frame_batch(recipe.preprocessor)
+        self.model, self.postprocessor = recipe.policy.model, recipe.postprocessor
+        self.ticks, self.steps = ticks, recipe.execution_steps()
+
+    def forward(self, *inputs):
+        *frames, state = inputs
+        for tick in range(-self.ticks, 0):
+            state = self.model.observe(self.batch(*(x[tick] for x in frames)), state)
+        return self.postprocessor(self.model.act(state)[:, : self.steps])[0].float(), state
+
+
+class MyExportRecipe(StatefulChunkRecipe):
+    def modules(self):
+        return {"first": Chunk(self, 1), "later": Chunk(self, self.execution_steps())}
+
+    def plan(self):
+        frame = [*self.features]
+        return RunPlan(
+            first_runs=[[ProgramRun("first", [*frame, "start"], ["action", "state"])]],
+            runs=[ProgramRun("later", [*frame, "state"], ["action", "state"])],
+            constants={"start": np.zeros((1, self.policy.config.hidden_dim), np.float32)},
+            history=dict.fromkeys(frame, self.execution_steps()),
+            carry=["state"],
+        )
+```
+
+- `history` says how many frames of each key the bundle keeps. The program gets them stacked, the oldest first.
+- `carry` names the values that go from one chunk to the next. The `first_runs` must write them. A policy whose first 2 chunks differ from the later ones gives 2 lists of runs.
+- The export plays the chunks of `first_runs` and 2 more from a reset, here 3, once with the policy's `select_action` and once with the plan in PyTorch, and compares them. So one chunk reads what a later chunk left. If something changes only after that, such as a cache that is full after 10 chunks, set `chunks = 12` in the recipe.
+- If the policy draws random numbers, a program reads them from the input `noise`: all the draws of a chunk, one after another in a flat tensor. `split_draws(noise, shapes)` gives them back, with the recipe's `draw_shapes`, as in `tdmpc`. If the policy seeds the same noise for every chunk, keep that noise in the program instead, as `longwam` does.
+
+## What the export checks
+
+| The export stops with                                                                                                  | What to do                                                                                                                                                         |
+| ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `.numpy() is not supported for tensor subclasses` or `Could not guard on data-dependent expression`                    | Python code reads the values of the frame, and PyTorch cannot trace that. The traceback shows the line. Write it with tensor operations.                           |
+| `computes another chunk from the same frame and noise each time`                                                       | The policy draws random numbers that the export cannot replay, such as those of NumPy. Draw them with `torch.randn`.                                               |
+| `select_action, which lerobot-rollout calls, plays actions 1.45 normalized units from the chunks the program computes` | `select_action` does more than play the chunk, such as a filter. Move that into `predict_action_chunk`. If it keeps a value, write a recipe like the last example. |
+| `KeyError: 'memry'`                                                                                                    | A run reads `memry`, and no earlier run of the chunk, no constant and no key of the frame has that name. A value of the last chunk must be in `carry`.             |
+| `program computes actions 0.158 normalized units from the ones lerobot-rollout plays`                                  | Your parts are wrong: a missing run, a sign, a step of the preprocessor. No compiler has run yet.                                                                  |
+| `The exported policy does not reproduce its test case`                                                                 | The compiled programs play other actions than the policy. Export with `torch_test` (below). If that passes, the compiler is the cause. If not, the recipe is.      |
+
+A normalized unit is the spread of an action in the training data. Try a new recipe on a float32 policy first: its tolerance is 2e-05. With bfloat16 it is 0.075 or more, and a small mistake can hide below that.
+
+## Test a recipe
+
+The quickest test needs no compiler. The backend of LeRobot's tests, `torch_test`, saves the traced programs and runs them in PyTorch. It raises an error if they do not play the policy's actions, and prints nothing if they do. Start `python` in the root of a LeRobot clone:
+
+```python
+from tests.export.torch_backend import export_in_this_process
+
+export_in_this_process("my_checkpoint", "my_test_bundle")
+```
+
+Options of `lerobot-export` go after the 2 folders, such as `"--task=pick up the cube"`. If your policy is in a package of your own, import that package first.
+
+A recipe in LeRobot also needs one entry in `CHECKPOINTS` in `tests/export/test_export_history.py`. `save_my_policy(path)` saves a tiny checkpoint of your policy:
+
+```python
+    "my_policy": Checkpoint(save_my_policy, programs=["actions", "encode", "step"]),
+```
+
+The test exports it with `torch_test`, and with XNNPACK and TensorRT where they are installed. Then it plays the bundle and the policy's `select_action` side by side for 24 ticks, on the same frames and noise. If a tiny checkpoint is hard to make, build the recipe in memory instead, with an entry in `RECIPES` in `tests/export/test_policy_programs.py`.
+
+The export and this test run only the exported task. If your bundle takes any task, add your checkpoint to `CHAINS` in `tests/export/test_policy_chunks.py` too, with a second task.
+
+Give the tiny policy random weights, with a fixed `torch.manual_seed`. If all its weights are equal, a recipe that swaps 2 cameras still plays the right actions, and the test passes.
+
+## Add a backend
+
+A backend is one config class, and its fields are options of `--backend`. A compiler that plugs into ExecuTorch starts from `ExecuTorchConfig`, and hands its partitioner, which picks the operations the compiler takes, to `lower`. This package adds 8-bit linear layers on the CPU:
+
+```python
+import contextlib
+from dataclasses import dataclass
+
+import torch
+
+from lerobot.export import ExecuTorchConfig, ExportBackendConfig, lower
+
+
+@ExportBackendConfig.register_subclass("executorch_xnnpack_int8")
+@dataclass
+class XNNPACKInt8Config(ExecuTorchConfig):
+    delegate = "XnnpackBackend"
+    bfloat16 = False
+    quantizations = {"int8": "torchao.quantization.pt2e"}
+
+    @contextlib.contextmanager
+    def quantized(self, module, samples, mode):
+        from executorch.backends.xnnpack.quantizer import xnnpack_quantizer as xnnpack
+        from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
+
+        config = xnnpack.get_symmetric_quantization_config(is_per_channel=True, is_dynamic=True)
+        quantizer = xnnpack.XNNPACKQuantizer().set_global(config)
+        prepared = prepare_pt2e(torch.export.export(module, samples[0]).module(), quantizer)
+        for sample in samples:
+            prepared(*sample)
+        yield convert_pt2e(prepared)
+
+    def compile(self, program, path):
+        from executorch.backends.xnnpack.partition.xnnpack_partitioner import XnnpackPartitioner
+
+        lower(program, [XnnpackPartitioner()], path)
+```
+
+```bash
+lerobot-export --policy.path=my_checkpoint --output_dir=my_int8_bundle \
+    --backend.type=executorch_xnnpack_int8 --quantize=int8 --tolerance=0.05
+```
+
+| Name                                       | What it says                                                                                                                                                                                                 |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `delegate`                                 | ExecuTorch's name for what runs the programs. The export stops at once on a machine that cannot run it.                                                                                                      |
+| `device`                                   | Where the parts are traced and checked: `cpu`, the default, or `cuda`. A bundle made on `cuda` names its GPU, and runs only on that kind.                                                                    |
+| `compile()`                                | Writes one traced part into the program file `path`. It may return a second file, such as the weights.                                                                                                       |
+| `packages`                                 | What to install to export, for the error message, such as `(*ExecuTorchConfig.packages, "mychip-executorch")`.                                                                                               |
+| `check()`                                  | Refuses a machine that cannot export, before anything is traced. Call `super().check()` first.                                                                                                               |
+| `bfloat16`                                 | `False` for a compiler without bfloat16. It then gets those parts in float32.                                                                                                                                |
+| `quantizations`, `quantized()`             | The `--quantize` modes, each with the module that registers its operators, or `None`. `quantized()` gives the module to trace. `samples` holds the inputs of the part, for a mode that measures their range. |
+| `runtime_imports`                          | Python modules to import before the programs load, such as one that registers the chip with ExecuTorch.                                                                                                      |
+| `runtime_modules`, `exact_runtime_modules` | Modules whose versions the bundle records. It refuses another version of an exact one.                                                                                                                       |
+
+A compiler with a file format of its own starts from `ExportBackendConfig`. It also needs a **runtime**, a class that loads one program file and runs it on NumPy arrays (`Program` in `lerobot.bundle`). A module that the backend lists in `runtime_imports` registers it, with `register_runtime("my_runtime", Runtime(load=MyProgram))`. The backend names it with `runtime = "my_runtime"`, and the ending of its files with `file_suffix = ".bin"`. `MyProgram(path, data)` gets the program file, and the second file of `compile()` or `None`. The robot's process imports that module. Keep it out of the package of your backend, which imports PyTorch: the robot needs that memory for the policy.
+
+## Where the files go
+
+|         | In LeRobot                                                                   | In a package of your own                                                                                             |
+| ------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Recipe  | `src/lerobot/policies/<type>/export_<type>.py`                               | `export_<type>.py`, beside `configuration_<type>.py` in your `lerobot_policy_<type>` package                         |
+| Backend | `src/lerobot/export/backends/<type>.py`, imported in the `__init__.py` there | an installed package named `lerobot_backend_<name>`, or any package you pass with `--backend.discover_packages_path` |
