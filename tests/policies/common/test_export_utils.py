@@ -14,11 +14,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import numpy as np
 import pytest
 import torch
+from PIL import Image
 from torch import nn
 
-from lerobot.policies.common.export_utils import load_modules, parameters_on_meta
+from lerobot.policies.common.export_utils import load_modules, parameters_on_meta, pillow_resize
 
 
 class Policy(nn.Module):
@@ -58,3 +60,15 @@ def test_load_modules_refuses_a_checkpoint_that_lacks_a_listed_weight():
 
     with pytest.raises(RuntimeError, match="lacks blocks.1.bias"):
         load_modules(policy, checkpoint, ["blocks.1"], "cpu")
+
+
+@pytest.mark.parametrize(("size", "resized"), [((480, 640), (336, 448)), ((96, 96), (224, 224))])
+def test_pillow_resize_gives_the_levels_of_pillows_bicubic_resize(size, resized):
+    # Noise, since on a smooth image a sum that rounds otherwise hardly ever moves a level.
+    image = torch.randint(256, (*size, 3), dtype=torch.uint8, generator=torch.Generator().manual_seed(0))
+    height, width = resized
+
+    levels = pillow_resize(image.permute(2, 0, 1).float(), height, width).permute(1, 2, 0)
+
+    expected = Image.fromarray(image.numpy()).resize((width, height), Image.Resampling.BICUBIC)
+    np.testing.assert_array_equal(levels, np.asarray(expected))

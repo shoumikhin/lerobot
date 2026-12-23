@@ -212,6 +212,10 @@ lerobot-eval \
   --rename_map='{"observation.images.image2":"observation.images.wrist_image"}'
 ```
 
+## Export
+
+Export a trained EO-1 with [`lerobot-export`](./export). Only a checkpoint trained with the default image processor (`--policy.use_fast_processor=false`) exports.
+
 ## Configuration Notes
 
 ### Image Processing

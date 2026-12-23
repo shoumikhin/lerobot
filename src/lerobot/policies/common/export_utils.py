@@ -22,12 +22,37 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
+from PIL import Image
 from torch import Tensor, nn
 from torch.nn.modules.module import register_module_parameter_registration_hook
 
 if TYPE_CHECKING:
     from lerobot.policies import PreTrainedPolicy
+
+
+def pillow_resize(image: Tensor, height: int, width: int) -> Tensor:
+    """8-bit levels `[..., H, W]` as Pillow's bicubic `Image.resize` makes them `height` x `width`, bit for bit.
+
+    Pillow resizes the width, then the height, in whole numbers: its weights times 2**22, each sum rounded to a level.
+    """
+    for size in (width, height):
+        image = image.mT
+        length = image.shape[-2]
+        if length == size:
+            continue
+        # Pillow's own weights: its resize of the identity times 2**22, in its 32-bit integer mode.
+        identity = Image.fromarray(np.eye(length, dtype=np.int32) << 22)
+        weights = np.asarray(identity.resize((size, length), Image.Resampling.BICUBIC)).T / 2**22
+        # Split after 10 bits, so that float32 holds every sum exactly in any order, and TF32 every factor.
+        high = np.round(weights * 1024) / 1024
+        coarse, fine = (
+            torch.from_numpy(part.astype(np.float32)).to(image.device) @ image
+            for part in (high, weights - high)
+        )
+        image = (coarse + (fine * 1024).floor() / 1024 + 0.5).floor().clamp(0, 255)
+    return image
 
 
 @contextmanager

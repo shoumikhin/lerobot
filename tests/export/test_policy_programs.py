@@ -16,7 +16,7 @@
 recipe checked does, and the recipe refuses what its program cannot compute."""
 
 import importlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import pytest
@@ -58,7 +58,13 @@ class Recipe:
 RECIPES = {
     "wall_x": Recipe("tests.policies.wall_x.export_stand_in", reads_task=True),
     "gaussian_actor": Recipe("tests.export.test_export_gaussian_actor", marks=(OLD_TORCH,)),
+    "eo1": Recipe("tests.policies.eo1.export_stand_in", ("monkeypatch",), cuda=True),
     "xvla": Recipe("tests.policies.xvla.test_xvla_export", ("tmp_path",), reads_task=True),
+}
+# Usual camera sizes, which the policy's processor makes smaller or larger.
+RECIPES |= {
+    f"{name}_resized": replace(RECIPES[name], options={"camera": camera})
+    for name, camera in {"eo1": (480, 640)}.items()
 }
 
 
@@ -97,3 +103,25 @@ def test_the_exported_program_computes_what_the_policy_does(request, name, devic
     inputs = tuple(torch.from_numpy(x).to(device) for x in (*frame.values(), *noise))
     with torch.no_grad():
         torch.testing.assert_close(program(*inputs), part.module(*inputs), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("name", "change", "error"),
+    [
+        pytest.param(
+            "eo1",
+            {"use_fast_processor": True},
+            "use_fast_processor=True",
+            id="eo1-fast-processor",
+        ),
+        pytest.param(
+            "molmoact2",
+            {"action_mode": "both", "inference_action_mode": "discrete"},
+            "--policy.inference_action_mode=continuous",
+            id="molmoact2-discrete",
+        ),
+    ],
+)
+def test_the_recipe_refuses_what_its_program_cannot_compute(request, name, change, error):
+    with pytest.raises(ValueError, match=error):
+        list(make_recipe(request, name, **change).parts())
