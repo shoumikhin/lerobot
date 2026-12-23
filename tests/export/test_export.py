@@ -69,6 +69,7 @@ from lerobot.scripts.lerobot_export import export
 from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_STATE
 from tests.export import checked_recipe, first_runs_recipe, noise_recipe
 from tests.export.backends import (
+    EXECUTORCH_VULKAN,
     GPU_BACKENDS,
     needs_executorch,
     needs_executorch_cuda,
@@ -1092,7 +1093,9 @@ def test_the_compile_step_removes_the_traced_part_before_the_backend_writes_its_
     assert traced == [False]
 
 
-@pytest.mark.parametrize("backend", ["executorch_coreml", "executorch_vgf", "executorch_xnnpack"])
+@pytest.mark.parametrize(
+    "backend", ["executorch_coreml", "executorch_vgf", "executorch_vulkan", "executorch_xnnpack"]
+)
 def test_only_a_backend_without_bfloat16_gets_a_bfloat16_part_in_float32(backend, tmp_path, monkeypatch):
     class Half(torch.nn.Module):
         def __init__(self):
@@ -1745,6 +1748,44 @@ def test_executorch_vgf_lowers_bfloat16_parts_when_asked(tmp_path):
     (actual,) = Runtime.get().load_program(path).load_method("forward").execute([x])
     # ExecuTorch's own tensor, since the tests load ExecuTorch as a bundle does (see conftest.py).
     torch.testing.assert_close(torch.from_dlpack(actual), expected, rtol=2e-2, atol=2e-2)
+
+
+@needs_executorch
+@pytest.mark.skipif(EXECUTORCH_VULKAN, reason="this ExecuTorch runs Vulkan programs")
+def test_a_backend_is_refused_before_tracing_by_an_installed_executorch_without_it():
+    with pytest.raises(
+        ValueError, match="cannot run executorch_vulkan programs on this machine: its VulkanBackend"
+    ):
+        ExportBackendConfig.get_choice_class("executorch_vulkan")().check()
+
+
+@needs_executorch
+@pytest.mark.parametrize("backend", ["executorch_vulkan", "executorch_coreml"])
+def test_a_backend_lowers_to_float16_only_when_asked(backend, tmp_path):
+    if backend == "executorch_coreml":
+        pytest.importorskip("coremltools")
+    # On Linux, ExecuTorch's package lowers to both but cannot run the programs.
+    config = ExportBackendConfig.get_choice_class(backend)
+    program = torch.export.export(torch.nn.Linear(64, 64).eval(), (torch.randn(1, 64),))
+    compiled = {}
+    for precision in ("float32", "float16"):
+        config(compute_precision=precision).compile(program, tmp_path / f"{precision}.pte")
+        compiled[precision] = (tmp_path / f"{precision}.pte").read_bytes()
+    assert all(config.delegate.encode() in data for data in compiled.values())
+    # The weights take most of the program, and in float16 half the bytes.
+    assert len(compiled["float16"]) < 0.75 * len(compiled["float32"])
+
+
+@needs_executorch
+def test_executorch_vulkan_computes_no_guard_for_attention_without_a_mask(tmp_path):
+    from lerobot.export.backends.executorch_vulkan import ExecuTorchVulkanConfig
+
+    path = tmp_path / "model.pte"
+    program = torch.export.export(_Attention(), (torch.randn(1, 8, 32),))
+    # Its compile step alone: ExecuTorch's package lowers to Vulkan but cannot run the programs.
+    ExecuTorchVulkanConfig().compile(program, path)
+    assert b"aten._softmax" in path.read_bytes()
+    assert b"aten.where" not in path.read_bytes()
 
 
 def test_export_writes_a_bundle_that_plays_like_pytorch_without_importing_torch(checkpoint, tmp_path):

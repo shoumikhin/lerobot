@@ -159,4 +159,8 @@ needs_executorch_mlx = pytest.mark.skipif(
     not (EXECUTORCH and sys.platform == "darwin" and _backend_runs("MLXBackend")),
     reason=f"needs a Mac with Apple Silicon, ExecuTorch 1.6 and PyTorch 2.15 ({INSTALLED})",
 )
+
+
+# ExecuTorch's packages compile Vulkan programs but cannot run them: that needs ExecuTorch built with Vulkan.
+EXECUTORCH_VULKAN = EXECUTORCH and _backend_runs("VulkanBackend")
 GPU_BACKENDS = ("executorch_cuda", "executorch_tensorrt")
