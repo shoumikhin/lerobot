@@ -15,6 +15,7 @@
 """Each policy's export recipe on a stand-in policy, in memory: its program computes what the eager module the
 recipe checked does, and the recipe refuses what its program cannot compute."""
 
+import contextlib
 import importlib
 from dataclasses import dataclass, field, replace
 
@@ -73,6 +74,7 @@ RECIPES = {
     "wall_oss_05_250x448": Recipe(
         "tests.policies.wall_oss_05.export_stand_in", options={"camera": (250, 448)}, reads_task=True
     ),
+    "molmoact2": Recipe("tests.policies.molmoact2.export_stand_in", ("monkeypatch",), reads_task=True),
     "eo1": Recipe("tests.policies.eo1.export_stand_in", ("monkeypatch",), cuda=True),
     # Bins 0, 5 and 191: numbers of one, one and three digits, where the checked frames' take three each.
     "dm05": Recipe(
@@ -91,7 +93,7 @@ RECIPES = {
 # Usual camera sizes, which the policy's processor makes smaller or larger.
 RECIPES |= {
     f"{name}_resized": replace(RECIPES[name], options={"camera": camera})
-    for name, camera in {"eo1": (480, 640), "wall_oss_05": (240, 320)}.items()
+    for name, camera in {"eo1": (480, 640), "wall_oss_05": (240, 320), "molmoact2": (480, 640)}.items()
 }
 
 
@@ -144,6 +146,12 @@ def test_the_exported_program_computes_what_the_policy_does(request, name, devic
         pytest.param("fineart_vla", {"text_recipe": False}, "has no text recipe", id="fineart-no-recipe"),
         pytest.param(
             "molmoact2",
+            {"crop_mode": "overlap-and-resize"},
+            "uses 'overlap-and-resize'",
+            id="molmoact2-crop",
+        ),
+        pytest.param(
+            "molmoact2",
             {"action_mode": "both", "inference_action_mode": "discrete"},
             "--policy.inference_action_mode=continuous",
             id="molmoact2-discrete",
@@ -182,3 +190,37 @@ def test_the_checks_refuse_another_prompt_or_other_pixels(request, monkeypatch, 
     monkeypatch.setattr(step_type, "__init__", broken_init)
     with pytest.raises(ValueError, match=error):
         list(make_recipe(request, name).parts())
+
+
+@pytest.mark.parametrize(
+    ("name", "levels", "refused"),
+    [("molmoact2_resized", 1, False), ("molmoact2_resized", 2, True), ("molmoact2", 1, True)],
+)
+def test_only_a_resized_pixel_of_molmoact2_may_be_one_level_off(request, monkeypatch, name, levels, refused):
+    """Its processor resizes on the CPU, and another device can round a value near a tie the other way."""
+    frame_inputs = importlib.import_module("lerobot.policies.molmoact2.export_molmoact2")._FrameInputs
+    init = frame_inputs.__init__
+
+    def moved_init(self, step):
+        init(self, step)
+        resize, moved = self.resize, torch.zeros(self.size)
+        moved[0] = levels
+        self.resize = lambda image: resize(image).round() + moved
+
+    monkeypatch.setattr(frame_inputs, "__init__", moved_init)
+    with pytest.raises(ValueError, match="'pixel_values' differs") if refused else contextlib.nullcontext():
+        list(make_recipe(request, name).parts())
+
+
+def test_molmoact2s_program_refuses_a_gripper_state_that_the_policy_refuses(request):
+    recipe = make_recipe(request, "molmoact2")
+    [part] = recipe.parts()
+    program = torch.export.export(part.module, part.example_inputs).module()
+    case = recipe.test_case()
+    # The largest value of a state with a NaN is NaN, which is not over 1.
+    frame = {**case.frame, OBS_STATE: np.array([np.nan, 0, 1.5], dtype=np.float32)}
+
+    with pytest.raises(ValueError, match="gripper values are not under"):
+        recipe._reference(frame, case.noise)
+    # A bundle stops at NaN.
+    assert program(*recipe._inputs(frame, case.noise)).isnan().all()

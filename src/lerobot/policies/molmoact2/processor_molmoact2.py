@@ -62,6 +62,7 @@ from lerobot.utils.constants import (
 )
 from lerobot.utils.import_utils import _scipy_available, _transformers_available, require_package
 
+from ..common.input_checks import check_input
 from .configuration_molmoact2 import MolmoAct2Config
 from .utils_molmoact2 import (
     hf_token as _hf_token,
@@ -632,6 +633,14 @@ def _normalization_masks_from_stats(
     return masks
 
 
+def _check_passthrough_range(tensor: Tensor, mask: Tensor, key: str) -> None:
+    outside = (tensor < -1.0) | (tensor > 1.0)
+    check_input(
+        ~(outside & ~mask.expand_as(tensor)),
+        f"MolmoAct2 {key} gripper values are not under [-1, 1]. Please set normalize_gripper=True.",
+    )
+
+
 class _MolmoAct2MaskedNormalizationMixin(_MaskedNormalizationBase):
     """Masks normalization to a per-feature subset; mixed into the Normalizer/Unnormalizer steps below."""
 
@@ -643,17 +652,6 @@ class _MolmoAct2MaskedNormalizationMixin(_MaskedNormalizationBase):
         while mask.ndim < tensor.ndim:
             mask = mask.unsqueeze(0)
         return mask
-
-    @staticmethod
-    def _validate_masked_passthrough_range(tensor: Tensor, mask: Tensor, key: str) -> None:
-        passthrough_mask = ~mask.expand_as(tensor)
-        if not bool(passthrough_mask.any()):
-            return
-        passthrough_values = tensor[passthrough_mask]
-        if bool(((passthrough_values < -1.0) | (passthrough_values > 1.0)).any()):
-            raise ValueError(
-                f"MolmoAct2 {key} gripper values are not under [-1, 1]. Please set normalize_gripper=True."
-            )
 
     def _apply_transform(
         self, tensor: Tensor, key: str, feature_type: FeatureType, *, inverse: bool = False
@@ -667,7 +665,7 @@ class _MolmoAct2MaskedNormalizationMixin(_MaskedNormalizationBase):
         if mask is None:
             return transformed
         if not inverse:
-            self._validate_masked_passthrough_range(tensor, mask, key)
+            _check_passthrough_range(tensor, mask, key)
         return torch.where(mask, transformed, tensor)
 
 
@@ -699,17 +697,6 @@ class MolmoAct2ClampNormalizedProcessorStep(ProcessorStep):
             tensor_mask = tensor_mask.unsqueeze(0)
         return tensor_mask
 
-    @staticmethod
-    def _validate_masked_passthrough_range(tensor: Tensor, mask: Tensor, key: str) -> None:
-        passthrough_mask = ~mask.expand_as(tensor)
-        if not bool(passthrough_mask.any()):
-            return
-        passthrough_values = tensor[passthrough_mask]
-        if bool(((passthrough_values < -1.0) | (passthrough_values > 1.0)).any()):
-            raise ValueError(
-                f"MolmoAct2 {key} gripper values are not under [-1, 1]. Please set normalize_gripper=True."
-            )
-
     def _clamp_tensor(self, tensor: Tensor, key: str) -> Tensor:
         mask = (self.normalization_masks or {}).get(key)
         if mask is None:
@@ -717,7 +704,7 @@ class MolmoAct2ClampNormalizedProcessorStep(ProcessorStep):
         tensor_mask = self._broadcast_feature_mask(mask, tensor)
         if tensor_mask is None:
             return tensor.clamp(-1.0, 1.0)
-        self._validate_masked_passthrough_range(tensor, tensor_mask, key)
+        _check_passthrough_range(tensor, tensor_mask, key)
         return torch.where(tensor_mask, tensor.clamp(-1.0, 1.0), tensor)
 
     def __call__(self, transition: EnvTransition) -> EnvTransition:
