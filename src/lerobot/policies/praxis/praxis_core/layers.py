@@ -26,7 +26,9 @@ of the expert outputs (``_PermuteRows``) and the chunked expert dispatch
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Literal
 
 import torch
@@ -96,24 +98,242 @@ def _dense_flex_attention(
     return torch.nan_to_num(out) if mask is not None else out
 
 
-FlexAttentionMode = Literal["compiled", "eager", "dense"]
+KeyRanges = tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True)
+class AttentionBlocks:
+    """A mask as runs of query rows that attend the same few contiguous key ranges (LeRobot addition).
+
+    ``runs`` holds ``(row_start, row_end, key_ranges)`` for every run of equal mask rows, in row order.
+    The chunk-causal masks of the towers have a few such runs, so their attention is a few unmasked
+    attentions over slices of the keys (``_split_flex_attention``).
+
+    ``key_bias`` is ``(start, bias)``: an additive float bias over the keys ``start : start + len(bias)``,
+    with ``-inf`` for the keys no query may attend, such as the rows of a padded text.
+    """
+
+    runs: tuple[tuple[int, int, KeyRanges], ...]
+    key_bias: tuple[int, Tensor] | None = None
+
+    @classmethod
+    def from_mask(cls, mask: Tensor) -> AttentionBlocks:
+        """The runs of a dense ``(queries, keys)`` bool mask."""
+        mask = mask.cpu()
+        changes = (mask[1:] != mask[:-1]).any(dim=1).nonzero().flatten() + 1
+        starts = [0, *changes.tolist()]
+        runs = []
+        for start, end in zip(starts, [*starts[1:], mask.shape[0]], strict=True):
+            edges = torch.diff(F.pad(mask[start].to(torch.int8), (1, 1))).nonzero().flatten().tolist()
+            runs.append((start, end, tuple(zip(edges[::2], edges[1::2], strict=True))))
+        return cls(tuple(runs))
+
+    @classmethod
+    def from_block_mask(cls, block_mask: BlockMask) -> AttentionBlocks:
+        """The runs of the block mask's ``mask_mod`` over all (query, key) pairs."""
+        queries, keys = block_mask.seq_lengths
+        device = block_mask.kv_num_blocks.device
+        qi = torch.arange(queries, device=device)[:, None]
+        ki = torch.arange(keys, device=device)[None, :]
+        return cls.from_mask(block_mask.mask_mod(None, None, qi, ki))
+
+    def rows(self, start: int, end: int) -> AttentionBlocks:
+        """The runs of the query rows ``start:end`` alone, numbered from ``start``. The keys stay the same."""
+        runs = []
+        for row_start, row_end, ranges in self.runs:
+            row_start, row_end = max(row_start, start), min(row_end, end)
+            if row_start < row_end:
+                runs.append((row_start - start, row_end - start, ranges))
+        return AttentionBlocks(tuple(runs), self.key_bias)
+
+    def bias_of(self, ranges: KeyRanges) -> Tensor | None:
+        """The key bias over the keys of ``ranges``, in order, or None when they hold no biased key."""
+        if self.key_bias is None:
+            return None
+        start, bias = self.key_bias
+        end = start + bias.shape[0]
+        if not any(begin < end and stop > start for begin, stop in ranges):
+            return None
+        parts = []
+        for begin, stop in ranges:
+            low, high = min(max(begin, start), stop), max(min(stop, end), begin)
+            parts += [
+                bias.new_zeros(low - begin),
+                bias[low - start : high - start],
+                bias.new_zeros(stop - high),
+            ]
+        return torch.cat([part for part in parts if part.numel()])
+
+
+class ContextCache:
+    """The context rows' share of a tower's calls, kept from a call over the whole sequence (LeRobot addition).
+
+    When no other row attends the rows ``start:end`` of a sequence and only those rows change from call to
+    call, as the encoder's noised chunks over the Euler steps, the other rows (the context) have the same
+    keys, values and outputs on every call. The first call runs the whole sequence, and ``whole`` keeps what
+    it is given. The tower then sets ``rows``, and later calls run only the rows ``start:end``: each attention
+    layer computes their keys and values and takes the context's from the cache (the original implementation's
+    encoder context reuse).
+    """
+
+    def __init__(self) -> None:
+        self.rows: tuple[int, int] | None = None
+        self._kept: dict[tuple[object, str], Tensor] = {}
+
+    def whole(self, owner: object, name: str, t: Tensor, dim: int) -> Tensor:
+        """``t`` over the whole sequence along ``dim``: as it is before ``rows`` is set, which keeps it under
+        ``(owner, name)``, and afterwards the kept tensor with its rows ``start:end`` replaced by ``t``."""
+        key = (owner, name)
+        if self.rows is None:
+            self._kept[key] = t
+            return t
+        start, end = self.rows
+        kept = self._kept[key]
+        after = kept.narrow(dim, end, kept.size(dim) - end)
+        return torch.cat([kept.narrow(dim, 0, start), t, after], dim=dim)
+
+
+def _key_slices(t: Tensor, ranges: KeyRanges) -> Tensor:
+    if len(ranges) == 1:
+        return t[:, :, ranges[0][0] : ranges[0][1]]
+    return torch.cat([t[:, :, start:end] for start, end in ranges], dim=2)
+
+
+def _split_flex_attention(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    block_mask: AttentionBlocks | BlockMask | None = None,
+    scale: float | None = None,
+    enable_gqa: bool = False,
+    kernel_options: dict[str, object] | None = None,
+) -> Tensor:
+    """The attention of ``_dense_flex_attention`` as unmasked SDPAs over the mask's runs (LeRobot addition).
+
+    A dense masked SDPA computes every (query, key) pair, also the masked ones: about twice the work
+    on the towers' masks. Here each run of rows attends only its key ranges. Masked keys add nothing to the
+    softmax, so this is the same attention in another reduction order. A run whose keys hold some of
+    ``AttentionBlocks.key_bias`` takes it as an additive mask. A ``BlockMask`` falls back to the dense form.
+    """
+    if not isinstance(block_mask, AttentionBlocks):
+        return _dense_flex_attention(q, k, v, block_mask, scale, enable_gqa, kernel_options)
+    pieces = []
+    for start, end, ranges in block_mask.runs:
+        bias = block_mask.bias_of(ranges)
+        pieces.append(
+            F.scaled_dot_product_attention(
+                q[:, :, start:end],
+                _key_slices(k, ranges),
+                _key_slices(v, ranges),
+                attn_mask=None if bias is None else bias.view(1, 1, 1, -1),
+                scale=scale,
+                enable_gqa=enable_gqa,
+            )
+        )
+    return torch.cat(pieces, dim=2)
+
+
+FlexAttentionMode = Literal["compiled", "eager", "dense", "split"]
+_FLEX_ATTENTION_MODE: FlexAttentionMode = "compiled"
 
 
 def set_flex_attention_mode(mode: FlexAttentionMode) -> None:
-    """Select the flex attention of the backbone: compiled (default), eager, or the dense SDPA form.
+    """Select the flex attention of the backbone: compiled (default), eager, the dense SDPA form, or
+    the split SDPA form.
 
     The compiled CPU kernel fails to build for some chunk-causal masks, and the eager kernel has
-    no CPU backward; CPU runs (tests, CPU-only hosts) select ``"dense"``. All three compute the
-    same attention. ``Attention.forward`` reads the module attribute at call time.
+    no CPU backward; CPU runs (tests, CPU-only hosts) select ``"dense"``. ``"split"`` runs the dense
+    form without a mask, a few SDPAs over the runs of the mask (``_split_flex_attention``), for
+    compilers that see only PyTorch operations. The towers then pass ``AttentionBlocks`` for their
+    masks, and the action expert runs its cross attention without a dense mask too
+    (``action_expert._cross_blocks``). All four compute the same attention.
+    ``Attention.forward`` reads the module attribute at call time.
     """
-    global _compiled_flex_attention
-    options = {"compiled": _FLEX_ATTENTION_COMPILED, "eager": flex_attention, "dense": _dense_flex_attention}
+    global _compiled_flex_attention, _FLEX_ATTENTION_MODE
+    options = {
+        "compiled": _FLEX_ATTENTION_COMPILED,
+        "eager": flex_attention,
+        "dense": _dense_flex_attention,
+        "split": _split_flex_attention,
+    }
     _compiled_flex_attention = options[mode]
+    _FLEX_ATTENTION_MODE = mode
+
+
+def flex_attention_mode() -> FlexAttentionMode:
+    """The flex attention of the backbone (see ``set_flex_attention_mode``)."""
+    return _FLEX_ATTENTION_MODE
 
 
 def set_flex_attention_compiled(compiled: bool) -> None:
     """Select the compiled (default) or the dense CPU flex attention (see ``set_flex_attention_mode``)."""
     set_flex_attention_mode("compiled" if compiled else "dense")
+
+
+_CUSTOM_KERNELS = True
+
+
+def set_custom_kernels(enabled: bool) -> None:
+    """Run the custom Triton kernels on CUDA (default) or the PyTorch ops they stand for (LeRobot addition).
+
+    The kernels are those of ``modulate`` and of the expert SwiGLU. ``torch.export`` records only PyTorch ops,
+    so the export of the policy runs without them. The PyTorch ops compute the same values with other rounding.
+    This covers the forward pass, which is all an export runs: the training backward keeps its SwiGLU kernel.
+    """
+    global _CUSTOM_KERNELS
+    _CUSTOM_KERNELS = enabled
+
+
+def custom_kernels_enabled() -> bool:
+    """Whether the custom Triton kernels run on CUDA (see ``set_custom_kernels``)."""
+    return _CUSTOM_KERNELS
+
+
+@dataclass(frozen=True)
+class ExportKernels:
+    """Kernels for steps of the routed experts and of the autoencoder, which an export gives its compiler as single
+    operations (LeRobot addition). Each returns the values of the PyTorch steps named here, which run where it is None.
+
+    * ``top_k_sum(rows, rows_of_token, scale)``: ``_sum_rows_of_tokens`` in the dtype of ``rows``.
+    * ``take_rows(x, index)``: ``x[index]``.
+    * ``expert_gate_up(x, index, gate_up_w, offsets)``: ``_expert_swiglu`` of the grouped GEMM of ``x[index]``. It
+      replaces ``take_rows``.
+    * ``route(x, weight, bias, top_k)``: the picked experts of each token and their scores in ``MoEFeedForward._route``.
+    * ``float8_rows(x, index)``: ``_float8_rows``.
+    * ``float8_grouped_mm(rows, rows_scale, data, scale, offsets)``: ``_float8_grouped_mm_pytorch`` in bfloat16.
+    * ``float8_gate_up(tokens, tokens_scale, index, data, scale, offsets)``: ``_expert_swiglu`` of the float8 grouped
+      GEMM of ``tokens[index]``, where ``tokens`` and ``tokens_scale`` are the float8 rows of the tokens.
+    * ``nvfp4_rows(x, rows_of_token)``: ``_nvfp4_rows``.
+    * ``nvfp4_gate_up(codes, scales, bank, offsets, row_global)``: ``_nvfp4_gate_up`` in bfloat16.
+    * ``nvfp4_down(codes, scales, bank, offsets, row_global)``: ``_nvfp4_down`` in bfloat16.
+    * ``norm_silu(x, gamma)``: ``silu(RMSNorm(x))`` of a ``(B, C, T, H, W)`` clip in the autoencoder, for the norm's
+      ``gamma``, in the autocast dtype of the convolution that reads it.
+    * ``add_avg_down(main, x)``: ``main`` plus the autoencoder's ``AvgDown3D`` of such a clip ``x`` with 2x2 spatial
+      patches, which folds only the time taps into channels.
+    """
+
+    top_k_sum: Callable[[Tensor, Tensor, Tensor], Tensor] | None = None
+    take_rows: Callable[[Tensor, Tensor], Tensor] | None = None
+    expert_gate_up: Callable[[Tensor, Tensor, Tensor, Tensor], Tensor] | None = None
+    route: Callable[[Tensor, Tensor, Tensor, int], tuple[Tensor, Tensor]] | None = None
+    float8_rows: Callable[[Tensor, Tensor | None], tuple[Tensor, Tensor]] | None = None
+    float8_grouped_mm: Callable[[Tensor, Tensor, Tensor, Tensor, Tensor], Tensor] | None = None
+    float8_gate_up: Callable[[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor], Tensor] | None = None
+    nvfp4_rows: Callable[[Tensor, Tensor | None], tuple[Tensor, Tensor, Tensor]] | None = None
+    nvfp4_gate_up: Callable[[Tensor, Tensor, Nvfp4Bank, Tensor, Tensor], Tensor] | None = None
+    nvfp4_down: Callable[[Tensor, Tensor, Nvfp4Bank, Tensor, Tensor], Tensor] | None = None
+    norm_silu: Callable[[Tensor, Tensor], Tensor] | None = None
+    add_avg_down: Callable[[Tensor, Tensor], Tensor] | None = None
+
+
+_EXPORT_KERNELS = ExportKernels()
+
+
+def set_export_kernels(kernels: ExportKernels) -> None:
+    """Run the steps of ``ExportKernels`` with ``kernels``, or all in PyTorch with ``ExportKernels()`` (LeRobot
+    addition). The modules read the module attribute at call time."""
+    global _EXPORT_KERNELS
+    _EXPORT_KERNELS = kernels
 
 
 # The router GEMM runs over row chunks of this size. A different chunking can
@@ -127,9 +347,10 @@ def to_device_async(t: Tensor, device: torch.device) -> Tensor:
     A ``.to(device)`` of a pageable CPU tensor waits until the GPU has run
     every queued kernel. The CPU then cannot queue the next kernels ahead of
     the GPU. This copy goes through pinned memory with ``non_blocking=True``.
-    The values are those of ``t.to(device)``.
+    The values are those of ``t.to(device)``. A trace, such as ``torch.export``, runs fake tensors, which
+    cannot be pinned, so it records the plain copy (LeRobot addition).
     """
-    if device.type != "cuda" or t.device.type != "cpu":
+    if device.type != "cuda" or t.device.type != "cpu" or torch.compiler.is_compiling():
         return t.to(device)
     return t.pin_memory().to(device, non_blocking=True)
 
@@ -187,11 +408,13 @@ def modulate(
     ``"mixed"`` and ``"float32"`` compute in float32. ``"bfloat16"`` computes
     in bf16. ``None`` uses the normal type promotion. With ``"mixed"``, 3-D
     CUDA inputs of one shape (or ``shift`` and ``scale`` of shape
-    ``(B, 1, C)``) go to a Triton kernel. That kernel can fuse the multiply
-    and the add, so its rounding is not the rounding of the eager path.
+    ``(B, 1, C)``) go to a Triton kernel, unless ``set_custom_kernels`` turned
+    it off. That kernel can fuse the multiply and the add, so its rounding is
+    not the rounding of the eager path.
     """
     compute: Literal["bfloat16", "float32"] | None = "float32" if dtype == "mixed" else dtype
-    case = _fused_modulate_case(x, shift, scale) if dtype == "mixed" and HAS_TRITON else None
+    fused = dtype == "mixed" and HAS_TRITON and _CUSTOM_KERNELS
+    case = _fused_modulate_case(x, shift, scale) if fused else None
     if case is None:
         return _modulate_eager(x, shift, scale, compute)
     return modulate_fused(x, shift, scale, rows=case == "rows")
@@ -377,7 +600,14 @@ class Attention(nn.Module):
         self.backend = backend
         self._kernel_options = {"BACKEND": "FLASH"} if backend == "flash" else None
 
-    def forward(self, x: Tensor, rope: Tensor | None, block_mask: BlockMask | None) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        rope: Tensor | None,
+        block_mask: BlockMask | AttentionBlocks | None,
+        context: ContextCache | None = None,
+    ) -> Tensor:
+        """With ``context``, the keys and values of the whole sequence come through ``ContextCache.whole``."""
         b, s, _ = x.shape
         d = self.head_dim
         q, k, v = self.in_proj(x)
@@ -390,6 +620,8 @@ class Attention(nn.Module):
             q, k = apply_rope(q, k, rope)
         q = self.q_norm(q)
         k = self.k_norm(k)
+        if context is not None:
+            k, v = context.whole(self, "k", k, 2), context.whole(self, "v", v, 2)
         out = _compiled_flex_attention(  # ty: ignore[no-matching-overload]
             q,
             k,
@@ -440,6 +672,114 @@ class SwiGLUFeedForward(nn.Sequential):
         super().__init__(SwiGLU(dim, hidden), nn.Linear(hidden, dim, bias=False))
 
 
+FLOAT8_MAX = 448.0
+
+
+@dataclass(frozen=True)
+class Float8Bank:
+    """An expert weight bank in float8 e4m3 with a float32 scale per expert and output column (LeRobot addition).
+
+    ``data`` (E, N, K) holds each output column's K values next to each other, as float8 tensor cores read
+    them: ``data[e, n]`` is the column ``w[e, :, n] / scale[e, n]`` rounded to float8, so that ``w`` is about
+    ``data.transpose(1, 2) * scale[:, None]``. ``torch._scaled_grouped_mm`` takes ``data.transpose(1, 2)``.
+    """
+
+    data: Tensor
+    scale: Tensor
+
+
+def _float8_bank(w: Tensor) -> tuple[Tensor, Tensor]:
+    """The float8 bank (E, N, K) and the float32 scales of a bank ``w`` (E, K, N): see ``Float8Bank``."""
+    columns = w.detach().transpose(1, 2).float()
+    scale = columns.abs().amax(dim=2).clamp(min=torch.finfo(torch.float32).tiny) / FLOAT8_MAX
+    return (columns / scale[:, :, None]).to(torch.float8_e4m3fn).contiguous(), scale
+
+
+# NVFP4: FP4 e2m1 values with a float8 e4m3 scale per NVFP4_BLOCK values along K and a float32 global scale per group.
+NVFP4_BLOCK = 16
+# A group's global scale is its largest magnitude over 448 * 6, so that its largest block scale fits float8 e4m3 and
+# its largest value fits FP4 e2m1.
+NVFP4_GLOBAL_DIVISOR = 2688.0
+# The values of the FP4 e2m1 codes 0 to 15 (bit 3 is the sign).
+_E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+
+
+@dataclass(frozen=True)
+class Nvfp4Bank:
+    """An expert weight bank in NVFP4 (LeRobot addition), as the original implementation's NVFP4 inference packs it.
+
+    ``codes`` (E, N, K / 8) int32 holds output column ``n``'s K values as FP4 e2m1 codes, eight per word, the first
+    in the lowest bits (TensorRT keeps no uint8 tensors inside an engine; the kernels read the words as bytes, two
+    codes per byte); ``scales`` (E, N, K / 16) float8 e4m3 holds a scale per 16 of them; ``global_scale``
+    (E,) float32 holds one scale per expert. ``w[e, k, n]`` is about ``value(codes) * scales * global_scale[e]``.
+    """
+
+    codes: Tensor
+    scales: Tensor
+    global_scale: Tensor
+
+
+def _nvfp4_global(largest: Tensor) -> Tensor:
+    """The float32 global scales of NVFP4 groups whose largest magnitudes are ``largest``.
+
+    As the original implementation's quantization-aware training rounds them: the largest magnitude in bfloat16,
+    at least 1e-12, times the float32 reciprocal of ``NVFP4_GLOBAL_DIVISOR``.
+    """
+    return largest.to(torch.bfloat16).clamp_min(1e-12).float() * (1.0 / NVFP4_GLOBAL_DIVISOR)
+
+
+def _e2m1_codes(v: Tensor) -> Tensor:
+    """The FP4 e2m1 codes of float32 ``v`` within [-6, 6]: the nearest value, ties to the even code, the sign from
+    the sign bit."""
+    m = v.abs()
+    code = torch.zeros(v.shape, dtype=torch.uint8, device=v.device)
+    for above in (m > 0.25, m >= 0.75, m > 1.25, m >= 1.75, m > 2.5, m >= 3.5, m > 5.0):
+        code += above.to(torch.uint8)
+    return code | ((v.view(torch.int32) >> 28) & 8).to(torch.uint8)
+
+
+def _nvfp4_quantize(x: Tensor, global_scale: Tensor) -> tuple[Tensor, Tensor]:
+    """The NVFP4 codes (R, K / 8) and block scales (R, K / 16) of the rows ``x`` (R, K), each row with its float32
+    global scale ``global_scale`` (R,): see ``Nvfp4Bank``.
+
+    The rounding of the original implementation: the block scale is the block's largest magnitude over 6 over the
+    global scale, within [2^-6, 448], in float8 e4m3, and each value is multiplied by the float32 reciprocal of the
+    global scale divided by the block scale.
+    """
+    rows, k = x.shape
+    blocks = x.float().reshape(rows, k // NVFP4_BLOCK, NVFP4_BLOCK)
+    g = global_scale.float()[:, None]
+    scales = (blocks.abs().amax(dim=2) * (1.0 / 6.0) / g).clamp(2.0**-6, 448.0).to(torch.float8_e4m3fn)
+    reciprocal = (1.0 / g) / scales.float()
+    codes = _e2m1_codes((blocks * reciprocal[:, :, None]).clamp(-6.0, 6.0).reshape(rows, k))
+    return (codes[:, 0::2] | (codes[:, 1::2] << 4)).view(torch.int32), scales
+
+
+def _nvfp4_dequantize(codes: Tensor, scales: Tensor) -> Tensor:
+    """The float32 values of NVFP4 codes (..., K / 8) and block scales (..., K / 16), without the global scale."""
+    values = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=codes.device)
+    codes = codes.view(torch.uint8)
+    k = codes.shape[-1] * 2
+    v = values[torch.stack((codes & 15, codes >> 4), dim=-1).long()].reshape(
+        *codes.shape[:-1], k // NVFP4_BLOCK, -1
+    )
+    return (v * scales.float()[..., None]).reshape(*codes.shape[:-1], k)
+
+
+def _nvfp4_bank(w: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    """The NVFP4 codes, block scales and global scales of a bank ``w`` (E, K, N): see ``Nvfp4Bank``. One global
+    scale per expert, from its largest magnitude."""
+    columns = w.detach().transpose(1, 2)
+    experts, n, k = columns.shape
+    global_scale = _nvfp4_global(columns.abs().amax(dim=(1, 2)))
+    codes = torch.empty(experts, n, k // 8, dtype=torch.int32, device=w.device)
+    scales = torch.empty(experts, n, k // NVFP4_BLOCK, dtype=torch.float8_e4m3fn, device=w.device)
+    # One expert at a time, so that the float32 copy is one expert's.
+    for e in range(experts):
+        codes[e], scales[e] = _nvfp4_quantize(columns[e], global_scale[e].expand(n))
+    return codes, scales, global_scale
+
+
 class RoutedExperts(nn.Module):
     """Expert weight banks, expert-first: gate|up (E, C, 2H), down (E, H, C)."""
 
@@ -447,6 +787,47 @@ class RoutedExperts(nn.Module):
         super().__init__()
         self.gate_up_weight = nn.Parameter(torch.empty(num_experts, dim, 2 * hidden))
         self.down_weight = nn.Parameter(torch.empty(num_experts, hidden, dim))
+
+    def to_float8(self) -> None:
+        """Keep the banks in float8 e4m3, with a float32 scale per expert and output column (LeRobot addition).
+
+        The banks become buffers of the same names (see ``Float8Bank``), with their scales in ``gate_up_scale``
+        and ``down_scale``. The experts then round each input row to float8 too, with a float32 scale per row,
+        and multiply on float8 tensor cores (``_float8_experts``). For an export: it cannot be undone.
+        """
+        for name in ("gate_up_weight", "down_weight"):
+            data, scale = _float8_bank(getattr(self, name))
+            delattr(self, name)
+            self.register_buffer(name, data)
+            self.register_buffer(name.replace("_weight", "_scale"), scale)
+
+    def to_nvfp4(self) -> None:
+        """Keep the banks in NVFP4, as the original implementation's NVFP4 inference packs them (LeRobot addition).
+
+        The banks become buffers of the same names holding the codes (see ``Nvfp4Bank``), with their block scales
+        in ``gate_up_scale`` and ``down_scale`` and their global scales in ``gate_up_global`` and ``down_global``.
+        The experts then round their input rows to NVFP4 too (``_nvfp4_experts``). For an export: it cannot be
+        undone.
+        """
+        for name in ("gate_up_weight", "down_weight"):
+            codes, scales, global_scale = _nvfp4_bank(getattr(self, name))
+            delattr(self, name)
+            self.register_buffer(name, codes)
+            self.register_buffer(name.replace("_weight", "_scale"), scales)
+            self.register_buffer(name.replace("_weight", "_global"), global_scale)
+
+    def banks(self) -> tuple[Tensor, Tensor] | tuple[Float8Bank, Float8Bank] | tuple[Nvfp4Bank, Nvfp4Bank]:
+        """The gate|up and down banks, as ``Float8Bank`` after ``to_float8`` and ``Nvfp4Bank`` after ``to_nvfp4``."""
+        if hasattr(self, "gate_up_global"):
+            return (
+                Nvfp4Bank(self.gate_up_weight, self.gate_up_scale, self.gate_up_global),
+                Nvfp4Bank(self.down_weight, self.down_scale, self.down_global),
+            )
+        if self.gate_up_weight.dtype != torch.float8_e4m3fn:
+            return self.gate_up_weight, self.down_weight
+        return Float8Bank(self.gate_up_weight, self.gate_up_scale), Float8Bank(
+            self.down_weight, self.down_scale
+        )
 
 
 class SharedExpert(nn.Module):
@@ -466,10 +847,10 @@ class SharedExpert(nn.Module):
 def _expert_swiglu(gate_up: Tensor) -> Tensor:
     """``silu(gate) * up`` of the routed experts.
 
-    On CUDA this runs the custom kernel of the original implementation. Its sigmoid rounds
-    differently from ``F.silu``.
+    On CUDA this runs the custom kernel of the original implementation, unless
+    ``set_custom_kernels`` turned it off. Its sigmoid rounds differently from ``F.silu``.
     """
-    if gate_up.is_cuda and HAS_TRITON:
+    if gate_up.is_cuda and HAS_TRITON and _CUSTOM_KERNELS:
         return swiglu_packed(gate_up)
     gate, up = gate_up.chunk(2, dim=-1)
     return F.silu(gate) * up
@@ -549,22 +930,35 @@ class _PermuteRows(torch.autograd.Function):
 def _dispatch_rows(top_idx: Tensor, gate: Tensor, num_experts: int) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Sort the (token, expert) rows of one chunk by expert.
 
-    Returns the sort order, the token and the gate of each sorted row and the
-    int32 end offsets of the expert groups.
+    Returns the ``top_k`` sorted rows of each token, the token and the gate of
+    each sorted row and the int32 end offsets of the expert groups.
     """
     num_tokens, top_k = top_idx.shape
     device = top_idx.device
+    if torch.compiler.is_exporting():
+        # TensorRT cannot sort this many rows, and a sort would split its engine at every routed layer (LeRobot
+        # addition). A token picks an expert at most once, so a count of each expert's tokens places every row.
+        picks = top_idx.t()
+        seen = torch.zeros(num_experts, num_tokens, device=device, dtype=torch.int32)
+        seen = seen.scatter(0, picks, 1).cumsum(dim=1, dtype=torch.int32)
+        offsets = seen[:, -1].cumsum(dim=0, dtype=torch.int32)
+        starts = offsets - seen[:, -1]
+        inverse = (seen + starts[:, None]).gather(0, picks).t().reshape(-1).long() - 1
+        order = torch.zeros_like(inverse).scatter(0, inverse, torch.arange(inverse.numel(), device=device))
+        return inverse.view(num_tokens, top_k), order // top_k, gate.reshape(-1)[order], offsets
     experts = top_idx.reshape(-1)
     _, order = experts.sort(stable=True)
     tokens = torch.arange(num_tokens, device=device).repeat_interleave(top_k)
     counts = torch.zeros(num_experts, device=device, dtype=torch.int64)
     counts.scatter_add_(0, experts.long(), torch.ones_like(experts, dtype=torch.int64))
     offsets = counts.cumsum(dim=0).to(torch.int32)
-    return order, tokens[order], gate.reshape(-1)[order], offsets
+    inverse = torch.empty_like(order)
+    inverse[order] = torch.arange(order.numel(), device=device)
+    return inverse.view(num_tokens, top_k), tokens[order], gate.reshape(-1)[order], offsets
 
 
 def _sum_rows_of_tokens(rows: Tensor, rows_of_token: Tensor, scale: Tensor) -> Tensor:
-    """``out[t] = sum_k rows[r] * scale[r]`` with ``r = rows_of_token[t, k]``.
+    """``out[t] = sum_k rows[r] * scale[t, k]`` with ``r = rows_of_token[t, k]``.
 
     The sum runs in float32 with four interleaved accumulators: slot ``s``
     goes to accumulator ``s % 4``, then ``((a0 + a1) + a2) + a3``. This is the
@@ -574,28 +968,186 @@ def _sum_rows_of_tokens(rows: Tensor, rows_of_token: Tensor, scale: Tensor) -> T
     acc = [torch.zeros(num_tokens, rows.size(1), device=rows.device, dtype=torch.float32) for _ in range(4)]
     for slot in range(top_k):
         r = rows_of_token[:, slot]
-        acc[slot % 4] = acc[slot % 4] + rows[r].float() * scale[r].unsqueeze(-1)
+        acc[slot % 4] = acc[slot % 4] + rows[r].float() * scale[:, slot].unsqueeze(-1)
     return ((acc[0] + acc[1]) + acc[2]) + acc[3]
 
 
-def _routed_chunk(
+def _float8_rows(x: Tensor, index: Tensor | None = None) -> tuple[Tensor, Tensor]:
+    """The rows ``x[index]`` (all of ``x`` without ``index``) in float8 e4m3, with a float32 scale per row: the
+    row's largest magnitude over ``FLOAT8_MAX``."""
+    rows = (x if index is None else x[index]).float()
+    scale = rows.abs().amax(dim=1).clamp(min=torch.finfo(torch.float32).tiny) / FLOAT8_MAX
+    return (rows / scale[:, None]).to(torch.float8_e4m3fn), scale
+
+
+# The GPUs whose float8 grouped GEMM torch._scaled_grouped_mm runs, as its own error message lists them.
+_SCALED_GROUPED_MM_GPUS = ((9, 0), (10, 0))
+
+
+def _float8_grouped_mm_pytorch(
+    rows: Tensor, rows_scale: Tensor, data: Tensor, scale: Tensor, offsets: Tensor, dtype: torch.dtype
+) -> Tensor:
+    """The grouped GEMM of float8 rows with a float8 bank (``Float8Bank`` ``data`` and ``scale``), both scales
+    applied to the float32 sums.
+
+    On CUDA in bfloat16 on a GPU that runs it, this is ``torch._scaled_grouped_mm``. Otherwise, as on the CPU, on
+    other GPUs or in the float32 rerun of an export's check, it multiplies the same scaled float8 values in
+    float32 and rounds the result to ``dtype``.
+    """
+    scaled = rows.is_cuda and torch.cuda.get_device_capability(rows.device) in _SCALED_GROUPED_MM_GPUS
+    if scaled and dtype == torch.bfloat16:
+        return torch._scaled_grouped_mm(
+            rows, data.transpose(1, 2), rows_scale, scale, offs=offsets, out_dtype=torch.bfloat16
+        )
+    a = rows.float() * rows_scale[:, None]
+    b = data.float().transpose(1, 2) * scale[:, None, :]
+    return torch._grouped_mm(a, b, offsets).to(dtype)
+
+
+def _float8_experts(
+    x: Tensor, index: Tensor, gate_up: Float8Bank, down: Float8Bank, offsets: Tensor
+) -> Tensor:
+    """``down(swiglu(gate_up(x[index])))`` of each row with its expert's float8 banks (LeRobot addition).
+
+    The input of each grouped GEMM is rounded to float8 per row (``_float8_rows``).
+    """
+    kernels = _EXPORT_KERNELS
+    to_float8 = kernels.float8_rows or _float8_rows
+    grouped_mm = kernels.float8_grouped_mm or functools.partial(_float8_grouped_mm_pytorch, dtype=x.dtype)
+    if kernels.float8_gate_up is not None:
+        # A row's scale depends only on its token, so each token is rounded once and the kernel gathers them.
+        tokens, tokens_scale = to_float8(x, None)
+        hidden = kernels.float8_gate_up(tokens, tokens_scale, index, gate_up.data, gate_up.scale, offsets)
+    else:
+        rows, rows_scale = to_float8(x, index)
+        hidden = _expert_swiglu(grouped_mm(rows, rows_scale, gate_up.data, gate_up.scale, offsets))
+    hidden, hidden_scale = to_float8(hidden, None)
+    return grouped_mm(hidden, hidden_scale, down.data, down.scale, offsets)
+
+
+def _nvfp4_rows(x: Tensor, rows_of_token: Tensor | None) -> tuple[Tensor, Tensor, Tensor]:
+    """The NVFP4 codes and block scales of the rows ``x`` and their float32 global scales (R,), each from its own
+    row's largest magnitude: see ``_nvfp4_quantize``. With ``rows_of_token`` (T, top_k), which holds each row number
+    once, ``x[t]`` becomes the rows ``rows_of_token[t]``."""
+    if rows_of_token is not None:
+        x = x[rows_of_token.reshape(-1).argsort() // rows_of_token.shape[1]]
+    row_global = _nvfp4_global(x.abs().amax(dim=1))
+    return *_nvfp4_quantize(x, row_global), row_global
+
+
+def _nvfp4_grouped_mm_pytorch(
+    codes: Tensor,
+    scales: Tensor,
+    bank_codes: Tensor,
+    bank_scales: Tensor,
+    offsets: Tensor,
+    dtype: torch.dtype,
+) -> Tensor:
+    """The grouped GEMM of NVFP4 rows with an NVFP4 bank, without their global scales: the float32 sums of the
+    products of their values, rounded to ``dtype``. One expert at a time, so that the float32 copy of the bank is one
+    expert's."""
+    a = _nvfp4_dequantize(codes, scales)
+    out = torch.zeros(codes.shape[0], bank_codes.shape[1], dtype=torch.float32, device=codes.device)
+    start = 0
+    for e, end in enumerate(offsets.tolist()):
+        if end > start:
+            out[start:end] = a[start:end] @ _nvfp4_dequantize(bank_codes[e], bank_scales[e]).t()
+        start = end
+    return out.to(dtype)
+
+
+def _nvfp4_rescale(raw: Tensor, rows_global: Tensor, bank_global: Tensor) -> Tensor:
+    """``raw`` times its row's and its expert's global scales, their product rounded to bfloat16 first, as the
+    original implementation rescales."""
+    multiplier = (rows_global * bank_global).to(torch.bfloat16).float()
+    return (raw.float() * multiplier[:, None]).to(raw.dtype)
+
+
+def _nvfp4_row_experts(offsets: Tensor, rows: int) -> Tensor:
+    """The expert of each of ``rows`` rows that end at ``offsets`` expert by expert (rows past them: the last)."""
+    index = torch.arange(rows, device=offsets.device, dtype=offsets.dtype)
+    return torch.bucketize(index, offsets, right=True).clamp_max(offsets.shape[0] - 1)
+
+
+def _nvfp4_gate_up(
+    codes: Tensor, scales: Tensor, bank: Nvfp4Bank, offsets: Tensor, row_global: Tensor, dtype: torch.dtype
+) -> Tensor:
+    """SwiGLU of the rescaled gate|up grouped GEMM of NVFP4 rows (``codes``, ``scales``, global scales
+    ``row_global``)."""
+    raw = _nvfp4_grouped_mm_pytorch(codes, scales, bank.codes, bank.scales, offsets, dtype)
+    experts = _nvfp4_row_experts(offsets, codes.shape[0])
+    return _expert_swiglu(_nvfp4_rescale(raw, row_global, bank.global_scale[experts]))
+
+
+def _nvfp4_down(
+    codes: Tensor, scales: Tensor, bank: Nvfp4Bank, offsets: Tensor, row_global: Tensor, dtype: torch.dtype
+) -> Tensor:
+    """The rescaled down grouped GEMM of NVFP4 rows (``codes``, ``scales``, global scales ``row_global``)."""
+    raw = _nvfp4_grouped_mm_pytorch(codes, scales, bank.codes, bank.scales, offsets, dtype)
+    return _nvfp4_rescale(raw, row_global, bank.global_scale[_nvfp4_row_experts(offsets, codes.shape[0])])
+
+
+def _nvfp4_experts(
+    x: Tensor, rows_of_token: Tensor, gate_up: Nvfp4Bank, down: Nvfp4Bank, offsets: Tensor
+) -> Tensor:
+    """``down(swiglu(gate_up(x[t])))`` of the rows ``rows_of_token[t]`` of each token with their experts' NVFP4 banks
+    (LeRobot addition).
+
+    As the original implementation's NVFP4 inference, but for one thing: the input of each grouped GEMM is rounded to
+    NVFP4 with a global scale per row, not one for all rows of an expert, so each token is rounded once. The GEMM's
+    bfloat16 result is multiplied by the row's and the expert's global scales.
+    """
+    kernels = _EXPORT_KERNELS
+    to_nvfp4 = kernels.nvfp4_rows or _nvfp4_rows
+    run_gate_up = kernels.nvfp4_gate_up or functools.partial(_nvfp4_gate_up, dtype=x.dtype)
+    run_down = kernels.nvfp4_down or functools.partial(_nvfp4_down, dtype=x.dtype)
+    codes, scales, row_global = to_nvfp4(x, rows_of_token)
+    hidden = run_gate_up(codes, scales, gate_up, offsets, row_global)
+    codes, scales, row_global = to_nvfp4(hidden, None)
+    return run_down(codes, scales, down, offsets, row_global)
+
+
+def _routed_chunk_group(
     x: Tensor,
     top_idx: Tensor,
     gate: Tensor,
-    gate_up_w: Tensor,
-    down_w: Tensor,
+    sizes: Sequence[int],
+    gate_up_w: Tensor | Float8Bank | Nvfp4Bank,
+    down_w: Tensor | Float8Bank | Nvfp4Bank,
     scaling: float,
-) -> Tensor:
-    """Float32 scaled routed sum of one token chunk (see ``MoEFeedForward``)."""
-    num_tokens, top_k = top_idx.shape
-    order, sorted_tokens, sorted_gate, offsets = _dispatch_rows(top_idx, gate, gate_up_w.shape[0])
-    rows = x[sorted_tokens].to(gate_up_w.dtype)
-    gate_up = torch._grouped_mm(rows, gate_up_w, offsets)
-    out = torch._grouped_mm(_expert_swiglu(gate_up), down_w, offsets)
-    inverse = torch.empty_like(order)
-    inverse[order] = torch.arange(order.numel(), device=x.device)
-    scale = sorted_gate.to(torch.float32) * scaling
-    return _sum_rows_of_tokens(out, inverse.view(num_tokens, top_k), scale)
+) -> list[Tensor]:
+    """The scaled routed sum, added in float32, of each token chunk of ``x`` (see ``MoEFeedForward``). The chunks
+    follow each other in ``x``, with ``sizes`` tokens each. Float8 banks run in float8 (``_float8_experts``).
+
+    The rows of all chunks are sorted by expert together (inside an expert, the rows of the first chunk
+    first), so the two grouped GEMMs read each expert's weights once for all chunks. Each output row of a
+    grouped GEMM depends only on its own input row, and each chunk sums only its own rows, so each sum has the
+    bits of its chunk run alone.
+    """
+    kernels = _EXPORT_KERNELS
+    if isinstance(gate_up_w, Nvfp4Bank):
+        assert isinstance(down_w, Nvfp4Bank)
+        rows_of_token, _, _, offsets = _dispatch_rows(top_idx, gate, gate_up_w.codes.shape[0])
+        out = _nvfp4_experts(x, rows_of_token, gate_up_w, down_w, offsets)
+    elif isinstance(gate_up_w, Float8Bank):
+        assert isinstance(down_w, Float8Bank)
+        rows_of_token, sorted_tokens, _, offsets = _dispatch_rows(top_idx, gate, gate_up_w.data.shape[0])
+        out = _float8_experts(x, sorted_tokens, gate_up_w, down_w, offsets)
+    else:
+        assert isinstance(down_w, Tensor)
+        rows_of_token, sorted_tokens, _, offsets = _dispatch_rows(top_idx, gate, gate_up_w.shape[0])
+        if kernels.expert_gate_up is None:
+            rows = x[sorted_tokens] if kernels.take_rows is None else kernels.take_rows(x, sorted_tokens)
+            hidden = _expert_swiglu(torch._grouped_mm(rows.to(gate_up_w.dtype), gate_up_w, offsets))
+        else:
+            hidden = kernels.expert_gate_up(x, sorted_tokens, gate_up_w, offsets)
+        out = torch._grouped_mm(hidden, down_w, offsets)
+    top_k_sum = kernels.top_k_sum or _sum_rows_of_tokens
+    chunks = zip(rows_of_token.split(list(sizes)), gate.split(list(sizes)), strict=True)
+    return [
+        top_k_sum(out, chunk_rows, chunk_gate.to(torch.float32) * scaling)
+        for chunk_rows, chunk_gate in chunks
+    ]
 
 
 def _routed_chunk_backward(
@@ -607,19 +1159,17 @@ def _routed_chunk_backward(
     down_w: Tensor,
     scaling: float,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """The gradients of ``_routed_chunk``, as in the original training code.
+    """The gradients of ``_routed_chunk_group``, as in the original training code.
 
     The chunk recomputes ``gate_up``. Returns the float32 gradients of ``x``
     and of the gates and the gradients of the two expert weight banks (in
     the weight dtype).
     """
     num_tokens, top_k = top_idx.shape
-    order, sorted_tokens, sorted_gate, offsets = _dispatch_rows(top_idx, gate, gate_up_w.shape[0])
+    rows_of_token, sorted_tokens, sorted_gate, offsets = _dispatch_rows(top_idx, gate, gate_up_w.shape[0])
     rows = x[sorted_tokens].to(gate_up_w.dtype)
     gate_up = torch._grouped_mm(rows, gate_up_w, offsets)
     scale = sorted_gate.to(torch.float32) * scaling
-    inverse = torch.empty_like(order)
-    inverse[order] = torch.arange(order.numel(), device=x.device)
     grad_rows_out = grad_out[sorted_tokens]
     hidden = _expert_swiglu(gate_up)
     grad_hidden_unscaled = torch._grouped_mm(grad_rows_out.to(gate_up.dtype), down_w.transpose(1, 2), offsets)
@@ -636,12 +1186,10 @@ def _routed_chunk_backward(
     grad_gate_up_w = torch._grouped_mm(rows.t(), grad_gate_up, offsets)
     grad_rows_in = torch._grouped_mm(grad_gate_up, gate_up_w.transpose(1, 2), offsets)
     del grad_gate_up
-    ones = torch.ones(order.numel(), device=x.device, dtype=torch.float32)
-    grad_x = _sum_rows_of_tokens(grad_rows_in, inverse.view(num_tokens, top_k), ones)
+    ones = torch.ones(num_tokens, top_k, device=x.device, dtype=torch.float32)
+    grad_x = _sum_rows_of_tokens(grad_rows_in, rows_of_token, ones)
     routed = grad_scale * scaling if scaling != 1.0 else grad_scale
-    grad_flat = torch.empty_like(routed)
-    grad_flat[order] = routed
-    return grad_x, grad_flat.view(num_tokens, top_k), grad_gate_up_w, grad_down
+    return grad_x, routed[rows_of_token], grad_gate_up_w, grad_down
 
 
 class _ChunkedRoutedExperts(torch.autograd.Function):
@@ -712,31 +1260,60 @@ class _ChunkedRoutedExperts(torch.autograd.Function):
         )
 
 
+def _rows_of_spans(t: Tensor, spans: Sequence[tuple[int, int]]) -> Tensor:
+    """The rows ``t[a : a + n]`` of each ``(a, n)`` of ``spans``, in order: one slice if they are adjacent."""
+    if all(a + n == b for (a, n), (b, _) in zip(spans, spans[1:], strict=False)):
+        return t.narrow(0, spans[0][0], sum(n for _, n in spans))
+    return torch.cat([t.narrow(0, a, n) for a, n in spans])
+
+
 def _routed_chunks(
     x: Tensor,
     top_idx: Tensor,
     gate: Tensor,
-    gate_up_w: Tensor,
-    down_w: Tensor,
+    gate_up_w: Tensor | Float8Bank | Nvfp4Bank,
+    down_w: Tensor | Float8Bank | Nvfp4Bank,
     scaling: float,
     step: int,
 ) -> Tensor:
     """The scaled routed sum over token chunks of ``step``, rounded once."""
-    num_tokens, c = x.shape
-    out = x.new_empty(num_tokens, c, dtype=torch.float32)
-    for start in range(0, max(num_tokens, 1), step):
-        end = min(start + step, num_tokens)
-        if end <= start:
+    return _routed_chunks_group(x, top_idx, gate, [x.shape[0]], gate_up_w, down_w, scaling, step)[0]
+
+
+def _routed_chunks_group(
+    x: Tensor,
+    top_idx: Tensor,
+    gate: Tensor,
+    lengths: Sequence[int],
+    gate_up_w: Tensor | Float8Bank | Nvfp4Bank,
+    down_w: Tensor | Float8Bank | Nvfp4Bank,
+    scaling: float,
+    step: int,
+) -> list[Tensor]:
+    """``_routed_chunks`` of each input. The inputs follow each other in ``x``, with ``lengths`` tokens each.
+
+    Each input keeps its own token chunks of ``step``, and chunk ``k`` of every input runs in one
+    ``_routed_chunk_group``.
+    """
+    starts = [sum(lengths[:i]) for i in range(len(lengths))]
+    outs = [x.new_empty(n, x.shape[1]) for n in lengths]
+    for start in range(0, max([*lengths, 1]), step):
+        group = [i for i, n in enumerate(lengths) if n > start]
+        if not group:
             break
-        out[start:end] = _routed_chunk(
-            x[start:end],
-            top_idx[start:end],
-            gate[start:end],
+        spans = [(starts[i] + start, min(step, lengths[i] - start)) for i in group]
+        sums = _routed_chunk_group(
+            _rows_of_spans(x, spans),
+            _rows_of_spans(top_idx, spans),
+            _rows_of_spans(gate, spans),
+            [n for _, n in spans],
             gate_up_w,
             down_w,
             scaling,
         )
-    return out.to(x.dtype)
+        for i, (_, n), chunk_sum in zip(group, spans, sums, strict=True):
+            outs[i][start : start + n] = chunk_sum
+    return outs
 
 
 RoutingHook = Callable[["MoEFeedForward", Tensor, Tensor], None]
@@ -790,18 +1367,55 @@ class MoEFeedForward(nn.Module):
         self.expert_bias = bias.to(device=self.expert_bias.device)
         return self
 
+    def _route(self, x: Tensor) -> tuple[Tensor, Tensor]:
+        """The picked experts of each token of ``x`` and their gates."""
+        if _EXPORT_KERNELS.route is None:
+            logits = _router_logits(self.router.weight, x)
+            scores = torch.sigmoid(logits)
+            biased = scores + self.expert_bias.to(scores.dtype)
+            _, top_idx = torch.topk(biased, self.top_k, dim=-1)
+            picked = scores.gather(dim=-1, index=top_idx)
+            if self.routing_hook is not None:
+                self.routing_hook(self, logits, top_idx)
+        else:
+            top_idx, picked = _EXPORT_KERNELS.route(x, self.router.weight, self.expert_bias, self.top_k)
+        gate = picked / picked.sum(dim=-1, keepdim=True)
+        return top_idx, gate.to(x.dtype)
+
+    def forward_pair(self, xs: Sequence[Tensor]) -> list[Tensor]:
+        """``[self(x) for x in xs]`` with one pass of the routed experts for all inputs.
+
+        The routing and the shared expert run per input, as in ``forward``. Token chunk ``k`` of every input is
+        dispatched together (``_routed_chunks_group``), so the grouped GEMMs read each expert's weights once for
+        all inputs, and every output has the bits of ``forward``. Without ``dispatch_chunk_size`` or with grad,
+        the inputs run one at a time.
+        """
+        if self.dispatch_chunk_size is None or torch.is_grad_enabled():
+            return [self(x) for x in xs]
+        flats = [x.reshape(-1, x.size(-1)) for x in xs]
+        routes = [self._route(x_flat) for x_flat in flats]
+        top_idx, gate = (torch.cat(parts) for parts in zip(*routes, strict=True))
+        shared = [self.shared(x_flat) for x_flat in flats]
+        gate_up_w, down_w = self.routed.banks()
+        routed = _routed_chunks_group(
+            torch.cat(flats),
+            top_idx,
+            gate,
+            [x_flat.shape[0] for x_flat in flats],
+            gate_up_w,
+            down_w,
+            float(self.routed_scaling_factor),
+            int(self.dispatch_chunk_size),
+        )
+        return [
+            (y_routed + y_shared).reshape(x.shape)
+            for y_routed, y_shared, x in zip(routed, shared, xs, strict=True)
+        ]
+
     def forward(self, x: Tensor) -> Tensor:
         shape = x.shape
         x_flat = x.reshape(-1, x.size(-1))
-        logits = _router_logits(self.router.weight, x_flat)
-        scores = torch.sigmoid(logits)
-        biased = scores + self.expert_bias.to(scores.dtype)
-        _, top_idx = torch.topk(biased, self.top_k, dim=-1)
-        picked = scores.gather(dim=-1, index=top_idx)
-        gate = picked / picked.sum(dim=-1, keepdim=True)
-        gate = gate.to(x_flat.dtype)
-        if self.routing_hook is not None:
-            self.routing_hook(self, logits, top_idx)
+        top_idx, gate = self._route(x_flat)
         y_shared = self.shared(x_flat)
         if self.dispatch_chunk_size is not None:
             # The chunked path applies the scaling factor itself.
@@ -820,25 +1434,31 @@ class MoEFeedForward(nn.Module):
         ``routed_scaling_factor``. The ``top_k`` scaled rows of a token are
         summed in float32 with four interleaved accumulators (slot ``s`` goes
         to accumulator ``s % 4``, then ``((a0 + a1) + a2) + a3``). The sum is
-        rounded to the dtype of ``x`` once, after all chunks. Returns the
-        scaled routed sum. With grad, ``_ChunkedRoutedExperts`` gives the
-        backward of the original training code.
+        rounded to the dtype of ``x`` once. Returns the scaled routed sum.
+        With grad, ``_ChunkedRoutedExperts`` gives the backward of the
+        original training code.
         """
         assert self.dispatch_chunk_size is not None
+        gate_up_w, down_w = self.routed.banks()
         args = (
             x,
             top_idx,
             gate,
-            self.routed.gate_up_weight,
-            self.routed.down_weight,
+            gate_up_w,
+            down_w,
             float(self.routed_scaling_factor),
             int(self.dispatch_chunk_size),
         )
-        if torch.is_grad_enabled() and (
-            x.requires_grad
-            or gate.requires_grad
-            or self.routed.gate_up_weight.requires_grad
-            or self.routed.down_weight.requires_grad
+        # The float8 and NVFP4 banks have no backward.
+        if (
+            torch.is_grad_enabled()
+            and isinstance(gate_up_w, Tensor)
+            and (
+                x.requires_grad
+                or gate.requires_grad
+                or self.routed.gate_up_weight.requires_grad
+                or self.routed.down_weight.requires_grad
+            )
         ):
             out = _ChunkedRoutedExperts.apply(*args)
             assert isinstance(out, Tensor)
@@ -848,6 +1468,8 @@ class MoEFeedForward(nn.Module):
     def _routed_forward(self, x: Tensor, top_idx: Tensor, gate: Tensor) -> Tensor:
         """Sort the (token, expert) rows by expert, run two grouped GEMMs,
         scale each row by its gate, undo the sort and sum over ``top_k``."""
+        if not isinstance(self.routed.banks()[0], Tensor):
+            raise ValueError("Float8 and NVFP4 expert banks run only with a dispatch_chunk_size.")
         num_tokens, c = x.shape
         device = x.device
         experts = top_idx.reshape(-1)
@@ -880,7 +1502,32 @@ class MoEFeedForward(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-Modulation = tuple[nn.Module, Tensor, ModulationDtype | None]
+@dataclass(frozen=True)
+class PatchRows:
+    """Per-token conditioning that repeats each row over a patch, kept as its distinct rows (LeRobot addition).
+
+    The full rows are ``lead`` rows used once, then each row of an ``(F, H, W)`` grid repeated over the
+    ``(ph, pw)`` patch of an ``(F, H * ph, W * pw)`` grid. ``rows`` (B, lead + F * H * W, C) holds the lead rows
+    and then the grid. A map of each row on its own, like a block's modulator, gives on the full rows what
+    ``expand`` gives of it on ``rows``, with ``ph * pw`` times fewer rows for the grid (the original
+    implementation's MOD_COMPACT).
+    """
+
+    rows: Tensor
+    lead: int
+    grid: tuple[int, int, int]
+    patch: tuple[int, int]
+
+    def expand(self, y: Tensor) -> Tensor:
+        """The full rows of ``y`` (B, lead + F * H * W, D), a row-wise map of ``rows``."""
+        (f, h, w), (ph, pw) = self.grid, self.patch
+        b, _, d = y.shape
+        lead, grid = y.split([self.lead, f * h * w], dim=1)
+        up = grid.view(b, f, h, 1, w, 1, d).expand(b, f, h, ph, w, pw, d).reshape(b, -1, d)
+        return torch.cat([lead, up], dim=1)
+
+
+Modulation = tuple[nn.Module, Tensor | PatchRows, ModulationDtype | None]
 
 
 class TransformerBlock(nn.Module):
@@ -918,16 +1565,52 @@ class TransformerBlock(nn.Module):
         self,
         x: Tensor,
         rope: Tensor | None,
-        block_mask: BlockMask | None = None,
+        block_mask: BlockMask | AttentionBlocks | None = None,
         modulation: Modulation | None = None,
+        context: ContextCache | None = None,
     ) -> Tensor:
+        x = self._attend(x, rope, block_mask, modulation, context)
+        return x + self.ffn(self.ln_out(x) * self.s)
+
+    def forward_pair(
+        self,
+        xs: Sequence[Tensor],
+        ropes: Sequence[Tensor | None],
+        block_masks: Sequence[BlockMask | AttentionBlocks | None],
+        contexts: Sequence[ContextCache | None],
+    ) -> list[Tensor]:
+        """``forward`` of each input, with one pass of a mixture of experts' routed experts for all inputs
+        (``MoEFeedForward.forward_pair``)."""
+        xs = [
+            self._attend(x, rope, mask, None, context)
+            for x, rope, mask, context in zip(xs, ropes, block_masks, contexts, strict=True)
+        ]
+        ffn_in = [self.ln_out(x) * self.s for x in xs]
+        if isinstance(self.ffn, MoEFeedForward):
+            ys = self.ffn.forward_pair(ffn_in)
+        else:
+            ys = [self.ffn(h) for h in ffn_in]
+        return [x + y for x, y in zip(xs, ys, strict=True)]
+
+    def _attend(
+        self,
+        x: Tensor,
+        rope: Tensor | None,
+        block_mask: BlockMask | AttentionBlocks | None,
+        modulation: Modulation | None,
+        context: ContextCache | None,
+    ) -> Tensor:
+        """The modulation, if any, and the attention half of the block."""
         if modulation is not None:
             modulator, x_mod, dtype = modulation
-            shift, scale = modulator(x_mod).chunk(2, dim=-1)
-            x = modulate(x, shift, 1 + scale, dtype=dtype)
-        x = x + self.mha(self.ln_in(x) * self.s, rope, block_mask)
-        x = x + self.ffn(self.ln_out(x) * self.s)
-        return x
+            if isinstance(x_mod, PatchRows):
+                shift, scale = modulator(x_mod.rows).chunk(2, dim=-1)
+                shift, scale = x_mod.expand(shift), x_mod.expand(1 + scale)
+            else:
+                shift, scale = modulator(x_mod).chunk(2, dim=-1)
+                scale = 1 + scale
+            x = modulate(x, shift, scale, dtype=dtype)
+        return x + self.mha(self.ln_in(x) * self.s, rope, block_mask, context)
 
 
 class Transformer(nn.Module):
@@ -936,7 +1619,8 @@ class Transformer(nn.Module):
     The first ``num_dense`` blocks have a dense SwiGLU, the others a mixture of
     experts. With ``mod_dim`` set, each block has a modulator: a linear map of
     the per-token conditioning ``x_mod`` to ``(shift, scale)``. The block input
-    is then ``modulate(x, shift, 1 + scale)``.
+    is then ``modulate(x, shift, 1 + scale)``. ``x_mod`` can be ``PatchRows``,
+    whose distinct rows the modulators map before they are expanded.
     """
 
     def __init__(
@@ -1000,33 +1684,60 @@ class Transformer(nn.Module):
         i: int,
         x: Tensor,
         rope: Tensor,
-        x_mod: Tensor | None = None,
-        block_mask: BlockMask | None = None,
+        x_mod: Tensor | PatchRows | None = None,
+        block_mask: BlockMask | AttentionBlocks | None = None,
+        context: ContextCache | None = None,
     ) -> Tensor:
         """Run block ``i``, with its modulation first when the stack has one."""
         if self.modulators is None:
-            return self.blocks[i](x, rope, block_mask)
+            return self.blocks[i](x, rope, block_mask, context=context)
         assert x_mod is not None, "a modulated stack needs x_mod"
         modulation = (self.modulators[i], x_mod, self.modulation_dtype)
-        return self.blocks[i](x, rope, block_mask, modulation)
+        return self.blocks[i](x, rope, block_mask, modulation, context)
 
     def forward(
         self,
         x: Tensor,
         rope_idx: Tensor,
-        x_mod: Tensor | None = None,
-        block_mask: BlockMask | None = None,
+        x_mod: Tensor | PatchRows | None = None,
+        block_mask: BlockMask | AttentionBlocks | None = None,
         tap_blocks: Sequence[int] = (),
+        context: ContextCache | None = None,
+        rope: Tensor | None = None,
     ) -> tuple[Tensor, list[Tensor]]:
         """Map ``x`` (B, N, C) to (B, N, C) and return the taps.
 
-        ``rope_idx`` is (B, N) int64. The taps are the outputs of the blocks in
-        ``tap_blocks``, in the order of ``tap_blocks``.
+        ``rope_idx`` is (B, N) int64. ``rope`` is its rotary table
+        (``rope_table``), if the caller has it already. The taps are the
+        outputs of the blocks in ``tap_blocks``, in the order of
+        ``tap_blocks``. ``context`` goes to every attention layer
+        (``Attention.forward``).
         """
-        rope = self.rope_table(rope_idx, x.size(-2))
+        if rope is None:
+            rope = self.rope_table(rope_idx, x.size(-2))
         taps: dict[int, Tensor] = {}
         for i in range(len(self.blocks)):
-            x = self.block_forward(i, x, rope, x_mod, block_mask)
+            x = self.block_forward(i, x, rope, x_mod, block_mask, context)
             if i in tap_blocks:
                 taps[i] = x
         return x, [taps[i] for i in tap_blocks]
+
+    def forward_pair(
+        self,
+        xs: Sequence[Tensor],
+        rope_idxs: Sequence[Tensor],
+        block_masks: Sequence[BlockMask | AttentionBlocks | None],
+        tap_blocks: Sequence[int] = (),
+        contexts: Sequence[ContextCache | None] | None = None,
+    ) -> list[tuple[Tensor, list[Tensor]]]:
+        """``forward`` of each input, block by block, so each mixture-of-experts block reads its routed
+        experts' weights once for all inputs (``TransformerBlock.forward_pair``)."""
+        ropes = [self.rope_table(rope_idx, x.size(-2)) for rope_idx, x in zip(rope_idxs, xs, strict=True)]
+        contexts = [None] * len(xs) if contexts is None else contexts
+        taps: list[dict[int, Tensor]] = [{} for _ in xs]
+        for i, block in enumerate(self.blocks):
+            xs = block.forward_pair(xs, ropes, block_masks, contexts)
+            if i in tap_blocks:
+                for tap, x in zip(taps, xs, strict=True):
+                    tap[i] = x
+        return [(x, [tap[i] for i in tap_blocks]) for x, tap in zip(xs, taps, strict=True)]

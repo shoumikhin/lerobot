@@ -33,6 +33,7 @@ from .sampler import (
     check_guidance,
     guidance_combine,
     seeded_normal,
+    video_step_of_action_step,
     window_time_grid,
 )
 
@@ -90,8 +91,16 @@ class SamplerSettings:
     ``layout`` is ``window_joint``, the sampler of the checkpoint
     (chunk-causal backbone). The window holds the ``d + 1`` chunks up to the
     served one, all noised at the same time and integrated jointly, video and
-    actions. It needs the ``euler`` solver and no expert-only sub-steps. See
+    actions. It needs the ``euler`` solver. See
     :meth:`PraxisModel.sample_window_joint`.
+
+    ``action_steps`` is the number of Euler steps of the actions, at least
+    ``num_steps`` (LeRobot addition). None takes ``num_steps``. With more
+    action steps, the actions step on their own grid
+    (``window_time_grid(action_steps, t_shift)``), and action step ``j``
+    reads the taps of video step ``video_step_of_action_step``. For a multiple
+    of ``num_steps`` that is the expert sub-stepping of ``action_substep_grid``;
+    other counts split the action steps as evenly as whole steps allow.
 
     ``cfg_scale`` and ``cfg_video_scale`` are the text guidance scales of the
     action velocity and of the video velocity. 1.0 turns guidance off. The
@@ -115,8 +124,10 @@ class SamplerSettings:
         check_guidance(self.cfg_scale, self.cfg_video_scale)
         if self.solver != "euler":
             raise ValueError("layout='window_joint' needs solver='euler'")
-        if self.action_steps not in (None, self.num_steps):
-            raise ValueError("layout='window_joint' has no expert-only sub-steps")
+        if self.action_steps is not None and self.action_steps < self.num_steps:
+            raise ValueError(
+                f"layout='window_joint' needs action_steps >= num_steps={self.num_steps}, got {self.action_steps}"
+            )
 
     @property
     def guided(self) -> bool:
@@ -239,9 +250,17 @@ class PraxisModel(nn.Module):
         Returns the video latent of the last chunk ``(1, 192, 6, h, w)`` (None
         with ``skip_last_video``) and its normalized action tokens
         ``(1, 6, A)``, float32.
+
+        More ``action_steps`` than steps (see ``SamplerSettings``) run as the plan
+        of the video passes and its finish, and take no ``trace``.
         """
         if settings.layout != "window_joint":
             raise ValueError(f"layout {settings.layout!r} is not 'window_joint'")
+        if settings.action_steps not in (None, settings.num_steps):
+            if trace is not None:
+                raise ValueError("a trace needs action_steps == num_steps")
+            plan = self.plan_window_joint(text, text_uncond, anchor, cleans, seed, settings, skip_last_video)
+            return self.finish_window_joint(plan, proprio_all)
         guided = settings.guided
         if guided and text_uncond is None:
             raise ValueError("text guidance needs the encoded blank caption")
@@ -463,8 +482,10 @@ class PraxisModel(nn.Module):
             self.device, non_blocking=True
         )
         settings = plan.settings
-        steps = window_time_grid(settings.num_steps, settings.t_shift)
-        for (cond, uncond), t_cur, t_next in zip(plan.taps, steps[:-1], steps[1:], strict=True):
+        action_steps = settings.action_steps or settings.num_steps
+        steps = window_time_grid(action_steps, settings.t_shift)
+        for j, (t_cur, t_next) in enumerate(zip(steps[:-1], steps[1:], strict=True)):
+            cond, uncond = plan.taps[video_step_of_action_step(j, settings.num_steps, action_steps)]
             velocity = self._action_velocity(cond, actions, proprio, t_cur, n_chunks)
             if uncond is not None:
                 unguided = self._action_velocity(uncond, actions, proprio, t_cur, n_chunks)

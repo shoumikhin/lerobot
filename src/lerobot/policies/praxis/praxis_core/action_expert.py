@@ -45,7 +45,10 @@ Trunk-rope layout (``rope={"kind": "trunk", ...}``, the checkpoint):
 Numerics: the weights and activations are bfloat16. The norms, the AdaLN
 scale and the timestep features run in float32 and cast back. The op order
 follows the original implementation exactly, so the output is bitwise equal for the
-same weights and inputs.
+same weights and inputs. The export's ``"split"`` flex attention mode (see
+``layers.set_flex_attention_mode``) runs the cross attention as unmasked attentions
+over the keys each chunk reads: the same attention in another reduction order, equal
+only up to rounding.
 
 ``run_expert_on_taps_k`` runs the expert on the taps of one chunk-causal
 encoder forward.
@@ -53,7 +56,9 @@ encoder forward.
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from typing import cast
+from dataclasses import replace
+from functools import lru_cache
+from typing import Any, cast
 
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -61,9 +66,12 @@ from torch import nn
 from torch.nn.attention.flex_attention import BlockMask, FlexKernelOptions
 
 from .layers import (
+    AttentionBlocks,
     RotaryEmbedding,
     _compiled_flex_attention_dynamic,
+    _split_flex_attention,
     apply_rope,
+    flex_attention_mode,
     to_device_async,
 )
 
@@ -458,6 +466,14 @@ def build_trunk_rope_masks(
     )
 
 
+@lru_cache
+def _cross_blocks(**layout: Any) -> AttentionBlocks:
+    """The runs of the cross mask (LeRobot addition). A trace, whose tensors hold no values, finds the runs of the
+    call before it here."""
+    cross, _ = build_trunk_rope_masks(**layout, device=torch.device("cpu"), block=False)
+    return AttentionBlocks.from_mask(cast(torch.Tensor, cross))
+
+
 # ---------------------------------------------------------------------------
 # Modules
 # ---------------------------------------------------------------------------
@@ -522,7 +538,7 @@ class ActionExpertBlock(nn.Module):
         cond: torch.Tensor,
         *,
         kv_source: torch.Tensor | None,
-        mask: torch.Tensor | BlockMask,
+        mask: torch.Tensor | BlockMask | AttentionBlocks,
         q_table: torch.Tensor,
         k_table: torch.Tensor,
         kernel_options: Mapping[str, int] | None = None,
@@ -548,7 +564,7 @@ class ActionExpertBlock(nn.Module):
         cond: torch.Tensor,
         *,
         kv_source: torch.Tensor | None,
-        mask: torch.Tensor | BlockMask,
+        mask: torch.Tensor | BlockMask | AttentionBlocks,
         q_table: torch.Tensor,
         k_table: torch.Tensor,
         kernel_options: Mapping[str, int] | None = None,
@@ -558,7 +574,8 @@ class ActionExpertBlock(nn.Module):
         ``q_table`` and ``k_table`` are trunk rotary tables ``(B, N, D/2, 2)``.
         The rotation runs BEFORE the q/k RMS norm. ``mask`` is a flex
         ``BlockMask`` (compiled dynamic flex attention with
-        ``kernel_options``) or a dense ``(Q, KV)`` bool mask (SDPA).
+        ``kernel_options``), a dense ``(Q, KV)`` bool mask (SDPA) or the mask's ``AttentionBlocks``
+        (unmasked SDPAs over the attended keys, see ``_split_flex_attention``).
         """
         b, q_len, _ = x.shape
         h = self.adaln_attn(x, cond)
@@ -591,6 +608,8 @@ class ActionExpertBlock(nn.Module):
                 ),
             )
             assert isinstance(attn, torch.Tensor)
+        elif isinstance(mask, AttentionBlocks):
+            attn = _split_flex_attention(qh, kh, vh, mask)
         else:
             attn = F.scaled_dot_product_attention(qh, kh, vh, attn_mask=mask[None, None])
         x = x + self.to_out(attn.transpose(1, 2).reshape(b, q_len, -1))
@@ -748,6 +767,8 @@ class ActionExpert(nn.Module):
         num_noised_frames: int,
         tokens_per_frame: int,
         window_size: int,
+        first_chunk: int = 0,
+        key_bias: tuple[int, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Predict the action velocity ``(1, T, action_patch_dim)``.
 
@@ -770,6 +791,13 @@ class ActionExpert(nn.Module):
             num_noised_frames: noised latent frames in ``trunk_features``.
             tokens_per_frame: tokens per latent frame.
             window_size: how many frames before its chunk a query can read.
+            first_chunk: the window's chunk of the first noised chunk, whose
+                ``future_chunk_embed`` row the chunk reads, when the noised
+                chunks before it are left out (LeRobot addition).
+            key_bias: ``(start, bias)``, an additive bias over the cross
+                attention's keys from ``start``, such as the ``-inf`` of a
+                padded text's rows (LeRobot addition). It needs the split
+                flex attention.
         """
         rope = self.rope_table
         if len(trunk_features) != self.num_cross_layers:
@@ -790,8 +818,7 @@ class ActionExpert(nn.Module):
 
         # Expert sequence: [proprio | future tokens | actions].
         act = self.action_encoder(noised_action_latents, a_t)
-        # The future_chunk_embed rows start at row 0.
-        chunk_rows = range(num_chunks)
+        chunk_rows = range(first_chunk, first_chunk + num_chunks)
         if chunk_rows.stop > self.future_chunk_embed.num_embeddings:
             raise ValueError(f"future_chunk_embed rows {chunk_rows} out of range")
         fut = self.future_tokens[None, None].expand(b, num_chunks, -1, -1)
@@ -811,19 +838,27 @@ class ActionExpert(nn.Module):
         cond = self.timestep_embedder(tok_t).to(x.dtype)
 
         num_global = 0 if global_tokens is None else global_tokens.shape[1]
+        layout = {
+            "num_action_tokens": t_lat,
+            "num_future_per_chunk": self.num_future_per_chunk,
+            "chunk_size": chunk_size,
+            "num_clean_frames": num_clean_frames,
+            "num_noised_frames": num_noised_frames,
+            "tokens_per_frame": tokens_per_frame,
+            "window_size": window_size,
+            "num_global_tokens": num_global,
+            "include_noised": not self.clean_only_conditioning,
+        }
         cross_mask, self_mask = build_trunk_rope_masks(
-            num_action_tokens=t_lat,
-            num_future_per_chunk=self.num_future_per_chunk,
-            chunk_size=chunk_size,
-            num_clean_frames=num_clean_frames,
-            num_noised_frames=num_noised_frames,
-            tokens_per_frame=tokens_per_frame,
-            window_size=window_size,
-            num_global_tokens=num_global,
-            device=device,
-            include_noised=not self.clean_only_conditioning,
-            block=self.attention == "flex_dynamic",
+            **layout, device=device, block=self.attention == "flex_dynamic"
         )
+        if self.attention == "sdpa" and flex_attention_mode() == "split":
+            # TensorRT runs its fused attention slower with a dense mask than without one.
+            cross_mask = _cross_blocks(**layout)
+        if key_bias is not None:
+            if not isinstance(cross_mask, AttentionBlocks):
+                raise ValueError("A padded text needs the split flex attention (set_flex_attention_mode).")
+            cross_mask = replace(cross_mask, key_bias=key_bias)
 
         kv_ids = kv_rope_ids.to(device).long()
         expected_kv = num_global + (num_clean_frames + num_noised_frames) * (tokens_per_frame)
@@ -900,6 +935,8 @@ def run_expert_on_taps_k(
     noised_actions: torch.Tensor,
     action_t_per_chunk: torch.Tensor,
     proprio_per_chunk: torch.Tensor,
+    first_chunk: int = 0,
+    text_bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run a trunk-rope expert on the taps of one chunk-causal encoder forward.
 
@@ -916,13 +953,20 @@ def run_expert_on_taps_k(
             ``text``). The expert reads them in ``expert.global_order``.
         noised_span: the noised frames, ``frames_per_chunk * n_chunks`` frames.
         clean_span: the clean frames, ``frames_per_chunk * (n_chunks - 1)``
-            frames, or None when ``n_chunks == 1``.
+            frames (see ``first_chunk``), or None when there are none.
         n_chunks: chunks in the window (K' = context depth + 1).
         frames_per_chunk: latent frames (and action tokens) per chunk.
         tokens_per_frame: tokens per latent frame.
         noised_actions: ``(1, frames_per_chunk * n_chunks, action_patch_dim)``.
         action_t_per_chunk: ``(1, n_chunks)`` flow time of each chunk.
         proprio_per_chunk: ``(1, n_chunks, proprio_patch_dim)`` boundary poses.
+        first_chunk: the window's chunk of the first noised chunk, when the
+            encoder left out the noised chunks before it (LeRobot addition).
+            The clean frames are then ``frames_per_chunk * (first_chunk +
+            n_chunks - 1)`` frames. Above 0, it takes one noised chunk
+            (``n_chunks`` 1), the layout ``noised_frame_offset`` knows.
+        text_bias: the key bias over the rows of a padded text
+            (``TapFeatures.text_bias``), or None (LeRobot addition).
 
     Returns:
         The action velocity ``(1, T, action_patch_dim)`` in the taps dtype.
@@ -936,7 +980,7 @@ def run_expert_on_taps_k(
     if set(global_spans) != set(expert.global_order):
         raise ValueError(f"global spans {sorted(global_spans)} != {sorted(expert.global_order)}")
     n_noised = frames_per_chunk * n_chunks
-    n_clean = frames_per_chunk * (n_chunks - 1)
+    n_clean = frames_per_chunk * (first_chunk + n_chunks - 1)
     if noised_span[1] != n_noised * tokens_per_frame:
         raise ValueError(f"noised span {noised_span} for {n_noised} frames")
     clean_len = 0 if clean_span is None else clean_span[1]
@@ -952,6 +996,8 @@ def run_expert_on_taps_k(
         return list(range(start, start + length))
 
     g_pos = [p for kind in expert.global_order for p in positions(global_spans[kind])]
+    kinds = expert.global_order
+    text_start = sum(global_spans[kind][1] for kind in kinds[: kinds.index("text")])
     s_pos = positions(clean_span) + positions(noised_span)
     g_idx = to_device_async(torch.tensor(g_pos, dtype=torch.long), device)
     s_idx = to_device_async(torch.tensor(s_pos, dtype=torch.long), device)
@@ -976,4 +1022,6 @@ def run_expert_on_taps_k(
         num_noised_frames=n_noised,
         tokens_per_frame=tokens_per_frame,
         window_size=n_clean + n_noised,
+        first_chunk=first_chunk,
+        key_bias=None if text_bias is None else (text_start, text_bias),
     )
