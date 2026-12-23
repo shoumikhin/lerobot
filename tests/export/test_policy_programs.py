@@ -59,6 +59,18 @@ RECIPES = {
     "wall_x": Recipe("tests.policies.wall_x.export_stand_in", reads_task=True),
     "gaussian_actor": Recipe("tests.export.test_export_gaussian_actor", marks=(OLD_TORCH,)),
     "eo1": Recipe("tests.policies.eo1.export_stand_in", ("monkeypatch",), cuda=True),
+    # Bins 0, 5 and 191: numbers of one, one and three digits, where the checked frames' take three each.
+    "dm05": Recipe(
+        "tests.policies.dm05.export_stand_in",
+        ("tmp_path",),
+        state=[-1.0, -0.96, 0.5],
+        cuda=True,
+        reads_task=True,
+    ),
+    # As the LIBERO training command in DM05's docs.
+    "dm05_no_state": Recipe(
+        "tests.policies.dm05.export_stand_in", ("tmp_path",), reads_task=True, options={"add_state": False}
+    ),
     "xvla": Recipe("tests.policies.xvla.test_xvla_export", ("tmp_path",), reads_task=True),
 }
 # Usual camera sizes, which the policy's processor makes smaller or larger.
@@ -125,3 +137,29 @@ def test_the_exported_program_computes_what_the_policy_does(request, name, devic
 def test_the_recipe_refuses_what_its_program_cannot_compute(request, name, change, error):
     with pytest.raises(ValueError, match=error):
         list(make_recipe(request, name, **change).parts())
+
+
+@pytest.mark.parametrize(
+    ("name", "broken", "error"),
+    [
+        pytest.param("dm05", "prompt", "writes another prompt", id="dm05-prompt"),
+        pytest.param("dm05", "pixels", "pixel values differ", id="dm05-pixels"),
+    ],
+)
+def test_the_checks_refuse_another_prompt_or_other_pixels(request, monkeypatch, name, broken, error):
+    """A program whose prompt or pixels are not the saved steps' is refused. Here the first bin's number gets
+    another number's tokens, as from a tokenizer that splits it otherwise alone, or the pixels move."""
+    step_type = importlib.import_module(f"lerobot.policies.{name}.export_{name}")._StatePromptStep
+    init = step_type.__init__
+
+    def broken_init(self, *args):
+        init(self, *args)
+        if broken == "prompt":
+            self.pieces[0] = self.pieces[1]
+        else:
+            process = self.image_processor
+            self.image_processor = lambda *a, **k: {"pixel_values": process(*a, **k)["pixel_values"] + 1}
+
+    monkeypatch.setattr(step_type, "__init__", broken_init)
+    with pytest.raises(ValueError, match=error):
+        list(make_recipe(request, name).parts())
