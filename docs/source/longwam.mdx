@@ -167,6 +167,17 @@ Training supervises future video and action chunks; inference receives only
 past/current observations. Adjust `--batch_size` to GPU memory and keep the
 checkpoint's camera order, action/state definitions, and denoising mode.
 
+## Export
+
+Export a trained Long-WAM with [`lerobot-export`](./export). The bundle runs only the
+task of the export, because its program holds the task's text context. The program also
+holds the starting noise, so a checkpoint with `inference_seed=None` needs
+`--policy.inference_seed=1`. `lerobot-rollout` keeps the history: the camera frames of the
+last `past_obs_steps + 1` control ticks.
+
+An export takes about 1 hour on a data center GPU, and up to about 60 GB of the
+computer's memory.
+
 ## Citation
 
 ```bibtex

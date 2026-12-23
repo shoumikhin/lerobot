@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, reduce
 from typing import Any
 
 import torch
@@ -55,16 +55,20 @@ def _pil_resample_axis(image: torch.Tensor, out_size: int, dim: int) -> torch.Te
     indices, weights = _pil_bilinear_weights(image.shape[dim], out_size)
     taps = max(len(row) for row in indices)
     index = torch.tensor([row + [row[-1]] * (taps - len(row)) for row in indices], device=image.device)
-    weight = torch.tensor([row + [0] * (taps - len(row)) for row in weights], device=image.device)
+    weight = torch.tensor(
+        [row + [0] * (taps - len(row)) for row in weights], dtype=image.dtype, device=image.device
+    )
     image = image.movedim(dim, -1)
     gathered = image[..., index.flatten()].unflatten(-1, index.shape)
-    total = (gathered * weight).sum(-1) + (1 << (_PIL_PRECISION_BITS - 1))
-    return (total >> _PIL_PRECISION_BITS).clamp(0, 255).movedim(-1, dim)
+    # Tap by tap: ExecuTorch 1.6's optimized `sum` adds in float32; 1.7 fixes it (pytorch/executorch#24596).
+    total = reduce(torch.add, (gathered * weight).unbind(-1)) + (1 << (_PIL_PRECISION_BITS - 1))
+    # A floor division, since PyTorch's Core ATen operators, which ExecuTorch takes, have no right shift.
+    return total.div(1 << _PIL_PRECISION_BITS, rounding_mode="floor").clamp(0, 255).movedim(-1, dim)
 
 
 def _pil_bilinear_resize(image: torch.Tensor, height: int, width: int) -> torch.Tensor:
     """Bit-exact `PIL.Image.resize(..., BILINEAR)` of uint8 `[..., H, W]` images, on their own device."""
-    image = image.long()
+    image = image.int()
     if image.shape[-1] != width:
         image = _pil_resample_axis(image, width, -1)
     if image.shape[-2] != height:
@@ -101,7 +105,10 @@ class LongWAMObservations(ObservationProcessorStep):
                     image.mul(255).round().to(torch.uint8), resized_height, resized_width
                 )
                 frames = frames[..., top : top + height, left : left + width]
-                observation[key] = frames.to(getattr(torch, self.image_dtype)).mul(2 / 255).sub(1)
+                # Released inference rounds to `image_dtype` after each step. Round with casts: ExecuTorch also rounds
+                # 2 / 255 to the dtype of the tensor it multiplies, and XNNPACK can skip a rounding.
+                dtype = getattr(torch, self.image_dtype)
+                observation[key] = frames.float().mul(2 / 255).to(dtype).float().sub(1).to(dtype)
                 continue
             image = image.reshape(-1, *image.shape[-3:]).float()
             image = functional.interpolate(
@@ -180,6 +187,11 @@ class LongWAMActionToggle(ActionProcessorStep):
         result = action.clone()
         result[..., self.dimensions] = torch.sign(1 - 2 * result[..., self.dimensions])
         return result
+
+    def without_threshold(self) -> "LongWAMActionToggle | None":
+        """Nothing, since the toggle is the threshold that `lerobot-export`'s check leaves out (see
+        `action_pipelines`), or the step itself when it toggles no dimension."""
+        return None if self.dimensions else self
 
     def get_config(self) -> dict[str, Any]:
         return {"dimensions": self.dimensions}
