@@ -73,6 +73,7 @@ from tests.export.backends import (
     needs_executorch,
     needs_executorch_cuda,
     needs_executorch_openvino,
+    needs_executorch_qnn_compiler,
     needs_executorch_tensorrt,
 )
 from tests.export.plugins import use_plugins
@@ -1582,8 +1583,8 @@ export([*sys.argv[2:], f"--output_dir={tempfile.mkdtemp(dir=sys.argv[1])}/b"])
 def test_a_backend_compiles_a_program_that_it_runs(backend, tmp_path):
     from lerobot.bundle.executorch import ExecuTorchProgram
 
-    # Test machines may have no GPU or Neural Engine for Core ML.
-    options = {"executorch_coreml": {"compute_units": "cpu_only"}}
+    # Test machines may have no GPU or Neural Engine for Core ML, and a QNN program is built for one chip.
+    options = {"executorch_coreml": {"compute_units": "cpu_only"}, "executorch_qnn": {"soc": "SM8650"}}
     config = ExportBackendConfig.get_choice_class(backend)(**options.get(backend, {}))
     try:
         config.check()
@@ -1597,7 +1598,11 @@ def test_a_backend_compiles_a_program_that_it_runs(backend, tmp_path):
     assert config.delegate.encode() in path.read_bytes()
     program = ExecuTorchProgram(path)
     (actual,) = program(x.numpy())
-    np.testing.assert_allclose(program.to_numpy(actual), model(x).detach().numpy(), rtol=1e-5, atol=1e-5)
+    # The Hexagon NPU computes in float16.
+    tolerance = 1e-2 if backend == "executorch_qnn" else 1e-5
+    np.testing.assert_allclose(
+        program.to_numpy(actual), model(x).detach().numpy(), rtol=tolerance, atol=tolerance
+    )
 
 
 class _Attention(torch.nn.Module):
@@ -1618,6 +1623,51 @@ def test_a_program_holds_no_tensor_as_large_as_the_attention_weights(backend, tm
     ExportBackendConfig.get_choice_class(backend)().compile(program, path)
     # 4 heads of 512 by 512 float32 weights are 4 MiB.
     assert path.stat().st_size < 2**20
+
+
+@needs_executorch_qnn_compiler
+def test_executorch_qnn_compiles_for_the_chip_it_is_given(monkeypatch, tmp_path):
+    from executorch.backends.qualcomm.serialization.qc_schema import QcomChipset, QnnExecuTorchHtpPrecision
+    from executorch.backends.qualcomm.utils import utils as qnn_utils
+
+    from lerobot.export.backends import executorch_qnn
+
+    chips = []
+
+    def compiler_spec(soc_model, backend_options):
+        chips.append((soc_model, backend_options.htp_options.precision))
+        raise RuntimeError("stopped after the compiler spec")
+
+    monkeypatch.setattr(qnn_utils, "generate_qnn_executorch_compiler_spec", compiler_spec)
+    x = torch.randn(3, 4)
+    program = torch.export.export(torch.nn.Linear(4, 2), (x,))
+    with pytest.raises(RuntimeError, match="stopped after the compiler spec"):
+        executorch_qnn.ExecuTorchQNNConfig(soc="QCS9100").compile(program, tmp_path / "model.pte")
+    assert chips == [(QcomChipset.QCS9100, QnnExecuTorchHtpPrecision.kHtpFp16)]
+
+
+@needs_executorch_qnn_compiler
+# No chip, a chip ExecuTorch does not know, or QCM6490: a Hexagon v68 NPU, which does not compute in float16.
+@pytest.mark.parametrize("options", [{}, {"soc": "SM0000"}, {"soc": "QCM6490"}])
+def test_executorch_qnn_refuses_a_chip_it_cannot_run_on_before_tracing(options):
+    from lerobot.export.backends.executorch_qnn import ExecuTorchQNNConfig
+
+    with pytest.raises(ValueError, match="--backend.soc must be one of"):
+        ExecuTorchQNNConfig(**options).check()
+
+
+@needs_executorch_qnn_compiler
+def test_executorch_qnn_says_why_the_qnn_libraries_do_not_load(monkeypatch):
+    from lerobot.export.backends import executorch_qnn
+
+    def missing_libcxx(name):
+        raise OSError("libc++.so.1: cannot open shared object file: No such file or directory")
+
+    monkeypatch.setattr(executorch_qnn, "ctypes", SimpleNamespace(CDLL=missing_libcxx))
+    with pytest.raises(
+        ValueError, match=r"cannot load Qualcomm's QNN libraries \(libc\+\+\.so\.1: cannot open"
+    ):
+        executorch_qnn.ExecuTorchQNNConfig(soc="SM8650").check()
 
 
 @pytest.fixture

@@ -22,6 +22,7 @@ a CUDA GPU for a CUDA backend, so the test is marked `executorch` and `gpu` whet
 import importlib
 import importlib.util
 import os
+import platform
 import subprocess
 import sys
 import warnings
@@ -116,6 +117,25 @@ needs_executorch_openvino = pytest.mark.skipif(
     ),
     reason="needs ExecuTorch 1.6 and PyTorch 2.15 off a Mac, and OpenVINO: pip install 'executorch[openvino]' nncf "
     f"({INSTALLED})",
+)
+
+
+def _executorch_has_qnn() -> bool:
+    """Whether ExecuTorch was built with QNN, as its Linux x86_64 package is: its QNN modules import this."""
+    try:
+        return importlib.util.find_spec("executorch.backends.qualcomm.python.PyQnnManagerAdaptor") is not None
+    except ImportError:
+        return False
+
+
+# ExecuTorch's QNN compiler comes with its Linux x86_64 package, and with a build that turns QNN on.
+EXECUTORCH_QNN = (
+    EXECUTORCH and sys.platform == "linux" and platform.machine() == "x86_64" and _executorch_has_qnn()
+)
+
+needs_executorch_qnn_compiler = pytest.mark.skipif(
+    not EXECUTORCH_QNN,
+    reason=f"needs ExecuTorch 1.6 with QNN, as its Linux x86_64 package has, and PyTorch 2.15 ({INSTALLED})",
 )
 
 
