@@ -17,7 +17,8 @@ import logging
 import draccus
 import pytest
 
-from lerobot.configs.default import DatasetConfig
+from lerobot.configs import parser
+from lerobot.configs.default import DatasetConfig, EvalConfig
 from lerobot.configs.train import TRAIN_CONFIG_NAME, TrainPipelineConfig
 
 
@@ -159,3 +160,14 @@ def test_dataset_config_removes_credentials_before_saving(tmp_path, caplog):
     TrainPipelineConfig(dataset=dataset_config)._save_pretrained(tmp_path)
     saved_config = json.loads((tmp_path / TRAIN_CONFIG_NAME).read_text())
     assert saved_config["dataset"]["storage_options"] == expected_options
+
+
+def test_a_command_prints_why_a_config_refuses_a_value(monkeypatch, capsys):
+    @parser.wrap()
+    def main(cfg: EvalConfig):
+        pass
+
+    monkeypatch.setattr("sys.argv", ["main", "--n_episodes=0"])
+    with pytest.raises(SystemExit):
+        main()
+    assert "ValueError: eval.n_episodes must be at least 1, got 0." in capsys.readouterr().err
