@@ -1,0 +1,274 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Bundles played next to their PyTorch policies, tick by tick, end to end on tiny checkpoints.
+
+Each bundle and its policy run in `lerobot-rollout`'s engines on the same frames and the same random draws,
+for many chunks, so what the bundle carries from frame to frame (past frames, a warm-started plan or
+caches), the programs it runs for each chunk and its noise are all exercised.
+"""
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from lerobot.bundle.engine import BundleEngine
+from lerobot.bundle.manifest import NOISE, Bundle, ProgramRun
+from lerobot.configs import PreTrainedConfig
+from lerobot.configs.types import FeatureType, PolicyFeature
+from lerobot.export.recipe import ReplayDraws, frame_shapes
+from lerobot.inference.sync import SyncInferenceEngine
+from lerobot.policies import make_pre_post_processors
+from lerobot.policies.common.export_history import HistoryChunkRecipe
+from lerobot.policies.factory import get_policy_class
+from lerobot.utils.constants import ACTION, OBS_STATE
+from tests.export.backends import BACKENDS as EXECUTORCH_BACKENDS, GPU_BACKENDS
+from tests.export.recipe_config import export_config
+from tests.export.test_export_recipe import FirstTwoActions
+from tests.export.torch_backend import export_in_this_process
+
+IMAGE = "observation.images.front"
+# Big enough for a 3x3 last ResNet feature map: on a 1x1 map SpatialSoftmax has one cell, so the camera
+# would not change the actions.
+FRAME = (96, 96)
+CROP = (84, 84)
+TASK = "pick up the cube"
+BACKENDS = {"torch_test": [], **{name: [mark] for name, mark in EXECUTORCH_BACKENDS.items()}}
+
+
+def _min_max(size: int) -> dict[str, torch.Tensor]:
+    return {"min": torch.full((size,), -2.0), "max": torch.full((size,), 3.0)}
+
+
+def vqbet_checkpoint(path, actions: int = 2, **changes) -> None:
+    from lerobot.policies.vqbet.configuration_vqbet import VQBeTConfig
+
+    config = VQBeTConfig(
+        input_features={
+            IMAGE: PolicyFeature(type=FeatureType.VISUAL, shape=(3, *FRAME)),
+            OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(2,)),
+        },
+        output_features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(actions,))},
+        n_obs_steps=3,
+        n_action_pred_token=2,
+        action_chunk_size=4,
+        crop_shape=CROP,
+        pretrained_backbone_weights=None,
+        use_group_norm=True,
+        spatial_softmax_num_keypoints=8,
+        vqvae_n_embed=8,
+        vqvae_embedding_dim=16,
+        vqvae_enc_hidden_dim=16,
+        gpt_input_dim=32,
+        gpt_output_dim=32,
+        gpt_hidden_dim=32,
+        gpt_n_layer=1,
+        gpt_n_head=2,
+        # Spread the code probabilities, so that the draws, not the logits, pick the codes.
+        bet_softmax_temperature=10.0,
+        device="cpu",
+        **changes,
+    )
+    stats = {OBS_STATE: _min_max(2), ACTION: _min_max(actions)}
+    _save(config, stats, path)
+
+
+def _save(config, stats, path) -> None:
+    torch.manual_seed(0)
+    policy = get_policy_class(config.type)(config)
+    policy.save_pretrained(path)
+    for processor in make_pre_post_processors(config, dataset_stats=stats):
+        processor.save_pretrained(path)
+
+
+@dataclass
+class Checkpoint:
+    """A tiny checkpoint that `save` writes into a folder, and how its bundle plays.
+
+    The bundle is exported for `task` with each of `backends` and `args`, and plays `ticks` frames, reset with
+    the policy at the tick `reset_at`. `tiny` patches the policy's class for the tiny checkpoint. `programs` are the
+    bundle's program names, if checked, and `check` checks what else it holds or plays.
+    """
+
+    save: Callable[[Path], object]
+    backends: tuple[str, ...] = ("torch_test", "executorch_xnnpack", "executorch_tensorrt")
+    task: str = TASK
+    args: tuple[str, ...] = ()
+    ticks: int = 24
+    reset_at: int | None = None
+    tiny: Callable[[pytest.MonkeyPatch], None] | None = None
+    programs: list[str] | None = None
+    check: Callable[[torch.nn.Module, Bundle, np.ndarray], None] | None = None
+    marks: tuple[pytest.MarkDecorator, ...] = ()
+
+
+# One checkpoint of a policy also runs on ExecuTorch, for Diffusion Policy in test_export_backends.py.
+CHECKPOINTS = {
+    "vqbet": Checkpoint(vqbet_checkpoint),
+    # Two code draws from one noise input, the second picked from the first.
+    "vqbet_sequential": Checkpoint(
+        lambda path: vqbet_checkpoint(path, sequentially_select=True), ("torch_test",)
+    ),
+}
+
+
+def play(
+    checkpoint: Checkpoint, path: Path, bundle: Bundle, monkeypatch
+) -> tuple[torch.nn.Module, np.ndarray, list[float]]:
+    """The PyTorch policy, the bundle's action on each tick, and the largest difference on each tick between
+    the bundle and the policy, on the same draws, in normalized action units."""
+    policy = get_policy_class(PreTrainedConfig.from_pretrained(path).type).from_pretrained(path)
+    reference = SyncInferenceEngine(
+        policy, *make_pre_post_processors(policy.config, path), {}, [], bundle.manifest.task or "", "cpu", ""
+    )
+    rng = np.random.default_rng(0)
+    features = policy.config.input_features
+    frames = [
+        {
+            name: rng.integers(0, 256, shape, dtype=np.uint8)
+            if features[name].type is FeatureType.VISUAL
+            else rng.random(shape, dtype=np.float32)
+            for name, shape in frame_shapes(features).items()
+        }
+        for _ in range(checkpoint.ticks)
+    ]
+    with ReplayDraws() as recorded:
+        reference.get_action(dict(frames[0]))
+    reference.reset()
+    shapes = recorded.shapes
+    engine = BundleEngine(bundle)
+    draws: list[np.ndarray] = []
+    # Seeded, so every run replays the same draws: the TD-MPC planner picks among candidates, and on another
+    # draw two of them could score close enough for rounding to pick another one.
+    standard_normal = np.random.default_rng(1).standard_normal
+    monkeypatch.setattr(
+        np.random,
+        "standard_normal",
+        lambda *args, **kwargs: draws.append(standard_normal(*args, **kwargs)) or draws[-1],
+    )
+    scale = np.asarray(bundle.manifest.action_scale, dtype=np.float32)
+    played, differences = [], []
+    for tick, frame in enumerate(frames):
+        if tick == checkpoint.reset_at:
+            engine.reset()
+            reference.reset()
+        drawn = len(draws)
+        actual = engine.get_action(dict(frame))
+        if len(draws) == drawn:
+            expected = reference.get_action(dict(frame))
+        else:
+            noise = torch.from_numpy(draws[-1].astype(np.float32)).flatten()
+            pieces = noise.split([math.prod(shape) for shape in shapes])
+            with ReplayDraws(
+                [piece.view(shape) for piece, shape in zip(pieces, shapes, strict=True)]
+            ) as replay:
+                expected = reference.get_action(dict(frame))
+            assert len(replay.shapes) == len(shapes)
+        played.append(actual)
+        differences.append(float((np.abs(actual - expected.numpy()) / scale).max()))
+    return policy, np.stack(played), differences
+
+
+@pytest.mark.parametrize(
+    ("name", "backend"),
+    [
+        pytest.param(name, backend, marks=[*checkpoint.marks, *BACKENDS[backend]])
+        for name, checkpoint in CHECKPOINTS.items()
+        for backend in checkpoint.backends
+    ],
+)
+def test_bundle_plays_like_the_pytorch_policy_over_many_ticks(name, backend, tmp_path, monkeypatch):
+    checkpoint, path = CHECKPOINTS[name], tmp_path / "checkpoint"
+    checkpoint.save(path)
+    if checkpoint.tiny is not None:
+        checkpoint.tiny(monkeypatch)
+    bundle = export_in_this_process(
+        path, tmp_path / "b", f"--task={checkpoint.task}", *checkpoint.args, backend=backend
+    )
+    if backend in GPU_BACKENDS:
+        # The GPU draws the noise, which the PyTorch policy cannot replay. Without that program the bundle reads
+        # the noise the host draws, which `play` replays, and its other programs run on the GPU as compiled.
+        manifest = bundle.manifest
+        assert manifest.runs[0] == ProgramRun(NOISE, [], [NOISE])
+        programs = {name: files for name, files in manifest.programs.items() if name != NOISE}
+        runs, first_runs = manifest.runs[1:], [runs[1:] for runs in manifest.first_runs]
+        bundle = Bundle(bundle.path, replace(manifest, programs=programs, runs=runs, first_runs=first_runs))
+    if checkpoint.programs is not None:
+        assert sorted(bundle.manifest.programs) == checkpoint.programs
+    policy, played, differences = play(checkpoint, path, bundle, monkeypatch)
+    # A compiled backend sums in another order than PyTorch, so hold it to the tolerance the bundle was checked with.
+    # Not `max`, which skips a NaN that does not come first.
+    assert np.all(np.array(differences) <= bundle.manifest.tolerance), differences
+    if checkpoint.check is not None:
+        checkpoint.check(policy, bundle, played)
+
+
+def test_the_action_scale_is_measured_at_the_width_the_policy_predicts(tmp_path):
+    from lerobot.policies.vqbet.export_vqbet import VQBeTExportRecipe
+    from lerobot.policies.vqbet.modeling_vqbet import VQBeTPolicy
+
+    vqbet_checkpoint(tmp_path, actions=3)
+    policy = VQBeTPolicy.from_pretrained(tmp_path)
+    preprocessor, postprocessor = make_pre_post_processors(policy.config, tmp_path)
+    # Right after the unnormalizer, which needs all three actions.
+    postprocessor.steps.insert(1, FirstTwoActions())
+    cfg = export_config()
+    recipe = VQBeTExportRecipe(policy, preprocessor, postprocessor, cfg)
+    assert recipe.test_case().action_scale.shape == (2,)
+
+
+def test_the_parts_are_checked_on_a_window_of_frames_that_all_differ(tmp_path, monkeypatch):
+    # The test case's first frame stands in for the ones not seen yet, so only other frames tell its two oldest apart.
+    vqbet_checkpoint(tmp_path / "ckpt")
+    check = HistoryChunkRecipe._check_chain
+
+    def oldest_two_swapped(self, run):
+        def swapped(*inputs):
+            *frames, noise = inputs
+            return run(*(x[[1, 0, *range(2, len(x))]] for x in frames), noise)
+
+        return check(self, swapped)
+
+    monkeypatch.setattr(HistoryChunkRecipe, "_check_chain", oldest_two_swapped)
+    with pytest.raises(ValueError, match="normalized units from the ones lerobot-rollout plays"):
+        # --tolerance allows for the compiler, and this check compares PyTorch with PyTorch.
+        export_in_this_process(tmp_path / "ckpt", tmp_path / "b", "--tolerance=1")
+
+
+def test_a_policy_whose_select_action_plays_other_actions_than_its_chunks_is_refused(tmp_path, monkeypatch):
+    from lerobot.policies.vqbet.modeling_vqbet import VQBeTPolicy
+
+    vqbet_checkpoint(tmp_path / "ckpt")
+    select = VQBeTPolicy.select_action
+    monkeypatch.setattr(
+        VQBeTPolicy, "select_action", lambda self, batch: select(self, batch).clamp(-0.1, 0.1)
+    )
+    with pytest.raises(ValueError, match="select_action, which lerobot-rollout calls"):
+        export_in_this_process(tmp_path / "ckpt", tmp_path / "b")
+
+
+def test_the_program_holds_uint8_only_in_its_inputs(tmp_path):
+    """TensorRT holds uint8 tensors only at an engine's inputs. A frame indexed before its cast would leave
+    that indexing to ExecuTorch's CUDA backend, outside the TensorRT engine."""
+    vqbet_checkpoint(tmp_path / "ckpt")
+    bundle = export_in_this_process(tmp_path / "ckpt", tmp_path / "b")
+    graph = torch.export.load(bundle.path / bundle.manifest.programs["model"].file).graph
+    uint8 = [node.op for node in graph.nodes if getattr(node.meta.get("val"), "dtype", None) == torch.uint8]
+    # The camera's frames the program takes in, and no tensor it computes.
+    assert uint8 == ["placeholder"]

@@ -163,4 +163,15 @@ needs_executorch_mlx = pytest.mark.skipif(
 
 # ExecuTorch's packages compile Vulkan programs but cannot run them: that needs ExecuTorch built with Vulkan.
 EXECUTORCH_VULKAN = EXECUTORCH and _backend_runs("VulkanBackend")
+
+# The mark of each backend the end-to-end tests export with. QNN, Vulkan and Core ML fail some of them (see the
+# docs), and VGF, through Arm's emulation layer when no Arm GPU is present, runs some too slowly for the rollout
+# test, so test_export.py tests the four on a small model.
+BACKENDS = {
+    "executorch_xnnpack": needs_executorch,
+    "executorch_openvino": needs_executorch_openvino,
+    "executorch_mlx": needs_executorch_mlx,
+    "executorch_cuda": needs_executorch_cuda,
+    "executorch_tensorrt": needs_executorch_tensorrt,
+}
 GPU_BACKENDS = ("executorch_cuda", "executorch_tensorrt")
