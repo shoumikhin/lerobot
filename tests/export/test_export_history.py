@@ -39,6 +39,9 @@ from lerobot.policies.common.export_history import HistoryChunkRecipe
 from lerobot.policies.factory import get_policy_class
 from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_STATE
 from lerobot.utils.import_utils import is_package_available
+from tests.export import (
+    tiny_multi_task_dit,
+)
 from tests.export.backends import BACKENDS as EXECUTORCH_BACKENDS, GPU_BACKENDS
 from tests.export.recipe_config import export_config
 from tests.export.test_export_recipe import FirstTwoActions
@@ -123,9 +126,49 @@ def diffusion_checkpoint(path, **sampler) -> None:
     _save(config, stats, path)
 
 
+def multi_task_dit_checkpoint(path, **sampler) -> None:
+    from lerobot.policies.multi_task_dit.configuration_multi_task_dit import MultiTaskDiTConfig
+
+    config = MultiTaskDiTConfig(
+        input_features={
+            IMAGE: PolicyFeature(type=FeatureType.VISUAL, shape=(3, *FRAME)),
+            OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(2,)),
+        },
+        output_features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(2,))},
+        # Three, so the test case of two ticks also has a frame the first one stands in for.
+        n_obs_steps=3,
+        horizon=8,
+        n_action_steps=4,
+        num_train_timesteps=10,
+        hidden_dim=32,
+        num_layers=1,
+        num_heads=2,
+        timestep_embed_dim=16,
+        # The tiny CLIP takes square images of its own size; the policy resizes the camera's.
+        image_resize_shape=(tiny_multi_task_dit.IMAGE_SIZE, tiny_multi_task_dit.IMAGE_SIZE),
+        image_crop_shape=None,
+        tokenizer_max_length=8,
+        device="cpu",
+        **sampler,
+    )
+    stats = {
+        IMAGE: {"mean": torch.full((3, 1, 1), 0.5), "std": torch.full((3, 1, 1), 0.2)},
+        OBS_STATE: _min_max(2),
+        ACTION: _min_max(2),
+    }
+    with pytest.MonkeyPatch.context() as patch:
+        tiny_multi_task_dit.use_tiny_clip(patch)
+        _save(config, stats, path)
+
+
 def _save(config, stats, path) -> None:
     torch.manual_seed(0)
     policy = get_policy_class(config.type)(config)
+    if config.type == "multi_task_dit":
+        # Untrained, its adaLN gates are zero, so the denoiser would ignore the frames, the task and the timestep.
+        for name, parameter in policy.named_parameters():
+            if "adaLN_modulation" in name:
+                torch.nn.init.normal_(parameter, std=0.1)
     policy.save_pretrained(path)
     for processor in make_pre_post_processors(config, dataset_stats=stats):
         processor.save_pretrained(path)
@@ -154,6 +197,10 @@ class Checkpoint:
 
 # Diffusion Policy and Multi-Task DiT sample with the schedulers of diffusers, an optional package.
 DIFFUSERS = pytest.mark.skipif(not is_package_available("diffusers"), reason="diffusers not installed")
+# Multi-Task DiT also encodes the task and the images with CLIP from transformers.
+TRANSFORMERS = pytest.mark.skipif(
+    not is_package_available("transformers"), reason="transformers not installed"
+)
 # One checkpoint of a policy also runs on ExecuTorch, for Diffusion Policy in test_export_backends.py.
 CHECKPOINTS = {
     "vqbet": Checkpoint(vqbet_checkpoint),
@@ -175,6 +222,11 @@ CHECKPOINTS = {
         ("torch_test",),
         programs=["actions", "encoder", "step"],
         marks=(DIFFUSERS,),
+    ),
+    "multi_task_dit_flow": Checkpoint(
+        lambda path: multi_task_dit_checkpoint(path, objective="flow_matching", num_integration_steps=5),
+        tiny=tiny_multi_task_dit.use_tiny_clip,
+        marks=(DIFFUSERS, TRANSFORMERS),
     ),
 }
 
