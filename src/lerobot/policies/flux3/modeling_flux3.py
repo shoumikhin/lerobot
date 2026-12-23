@@ -163,8 +163,9 @@ class Flux3Policy(PreTrainedPolicy):
         return policy
 
     # ------------------------------------------------------------------ construction hooks
-    # Construct on CPU; the factory/from_pretrained device move places the DiT and frozen encoders
-    # together via _apply. These loaders are never called from forward.
+    # Construct on the default device: the CPU, unless the caller builds under `torch.device`, as an export
+    # does. The factory/from_pretrained device move places the DiT and frozen encoders together via _apply.
+    # These loaders are never called from forward.
     def _dit_params(self, config: Flux3Config) -> JointSingleSeqParams:
         base = JointSingleSeqParams(**(config.dit_config or {}))
         base = restrict_content_streams(base, REQUIRED_CONTENT_STREAMS)
@@ -183,7 +184,7 @@ class Flux3Policy(PreTrainedPolicy):
             self.dit_params,
             ckpt,
             modality=self.modality,
-            device="cpu",
+            device=torch.get_default_device(),
             dtype=self.dtype_,
             strict_heads=False,
             head_seed=config.head_init_seed,
@@ -191,13 +192,15 @@ class Flux3Policy(PreTrainedPolicy):
 
     def _build_video_vae(self, config: Flux3Config):
         """Frozen Video VAE. Tests replace this hook with a shape-compatible fake."""
-        return load_video_vae(config.video_vae_id, device="cpu", compile_model=config.compile_model)
+        return load_video_vae(
+            config.video_vae_id, device=torch.get_default_device(), compile_model=config.compile_model
+        )
 
     def _build_text_encoder(self, config: Flux3Config) -> nn.Module:
         """Load the frozen Qwen3-VL text encoder."""
         return load_text_encoder(
             config.text_encoder_id,
-            device="cpu",
+            device=torch.get_default_device(),
             compile_model=config.compile_model,
         )
 
@@ -332,12 +335,12 @@ class Flux3Policy(PreTrainedPolicy):
     # ------------------------------------------------------------------ batch helpers
     def _flip(self, x: Tensor) -> Tensor:
         """``x -> 1 - x`` on the configured gripper dims (last axis). Self-inverse."""
-        dims = list(self.config.gripper_flip_dims)
+        dims = {dim % x.shape[-1] for dim in self.config.gripper_flip_dims}
         if not dims:
             return x
-        x = x.clone()
-        x[..., dims] = 1.0 - x[..., dims]
-        return x
+        # OpenVINO 2026.5.1 cannot convert `x[..., dims] = 1.0 - x[..., dims]` when it writes one value.
+        flipped = torch.tensor([dim in dims for dim in range(x.shape[-1])], device=x.device)
+        return torch.where(flipped, 1.0 - x, x)
 
     def _cameras(self, batch: dict[str, Any]) -> Tensor:
         """Stack the configured cameras: ``(B, n_cams, T, 3, H, W)`` (``T = 1`` for single frames)."""

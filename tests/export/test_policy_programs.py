@@ -88,6 +88,7 @@ RECIPES = {
     "dm05_no_state": Recipe(
         "tests.policies.dm05.export_stand_in", ("tmp_path",), reads_task=True, options={"add_state": False}
     ),
+    "flux3": Recipe("tests.policies.flux3.export_stand_in", ("monkeypatch",), seeded=True, reads_task=True),
     "nat_vla": Recipe("tests.policies.nat_vla.export_stand_in", ("tmp_path",), seeded=True, reads_task=True),
     "xvla": Recipe("tests.policies.xvla.test_xvla_export", ("tmp_path",), reads_task=True),
 }
