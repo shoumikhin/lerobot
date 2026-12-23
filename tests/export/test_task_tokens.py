@@ -1,0 +1,291 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""A bundle's task tokens: the prompt text, the token rows, new tasks, and the task an engine runs."""
+
+import json
+import sys
+from collections import Counter
+from dataclasses import asdict
+
+import numpy as np
+import pytest
+import torch
+from safetensors.numpy import load_file, save_file as save_numpy
+from safetensors.torch import save_file
+from torch import Tensor, nn
+
+from lerobot.bundle import target as target_module, task_tokens as task_tokens_module
+from lerobot.bundle.engine import BundleEngine
+from lerobot.bundle.manifest import (
+    EMBEDDINGS,
+    KNOWN_TASKS,
+    MANIFEST,
+    TASK_EMBEDDINGS,
+    TASK_LENGTH,
+    TEST_CASE,
+    TOKENIZER,
+    Bundle,
+    TaskTokens,
+)
+from lerobot.bundle.task_tokens import TaskEncoder, clean
+from lerobot.utils.constants import OBS_STATE
+from tests.export.torch_backend import make_bundle, record_places
+from tests.torch_free import assert_runs_without_torch
+
+OPS = [["strip"], ["replace", "_", " "], ["template", "task: {task} ."]]
+WORDS = ["task:", ".", "pick", "place", "the", "cube", "box", "and", "then", "it"]
+# The ids of the prompts "task: pick the cube ." and "task: place the box ." in the test tokenizer.
+PICK = [0, 2, 4, 5, 1]
+PLACE = [0, 3, 4, 6, 1]
+# "task: pick it .", one token shorter.
+PICK_IT = [0, 2, 9, 1]
+
+
+def write_task_files(folder, table: Tensor, known: dict[str, list[int]]) -> TaskTokens:
+    tokenizers = pytest.importorskip("tokenizers")
+    model = tokenizers.models.WordLevel({word: i for i, word in enumerate(WORDS)} | {"[UNK]": 99}, "[UNK]")
+    tokenizer = tokenizers.Tokenizer(model)
+    tokenizer.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()
+    # What Transformers leaves in the file after a padded and truncated call.
+    tokenizer.enable_padding(length=8)
+    tokenizer.enable_truncation(2)
+    tokenizer.save(str(folder / TOKENIZER))
+    save_file({"embeddings": table}, folder / EMBEDDINGS)
+    (folder / KNOWN_TASKS).write_text(json.dumps(known))
+    return TaskTokens(OPS, 6)
+
+
+@pytest.mark.parametrize(
+    "ops, task, expected",
+    [
+        (OPS, "  pick_the_cube ", "task: pick the cube ."),
+        ([["lower"], ["keep", "alnum", "space", "_"]], "Pick, the CUBE_2!", "pick the cube_2"),
+        ([["default", "do it"], ["template", "{task}."]], "", "do it."),
+    ],
+)
+def test_prompt_ops_make_the_prompt(ops, task, expected):
+    assert clean(ops, task) == expected
+
+
+@pytest.mark.parametrize(
+    "op", [["shout"], [], ["strip", "x"], ["replace", "_"], ["keep"], ["keep", "alnum", "digit"]]
+)
+def test_an_op_this_version_does_not_know_is_refused(op):
+    with pytest.raises(ValueError, match="does not know the .*Upgrade LeRobot"):
+        clean([op], "pick the cube")
+
+
+def test_task_rows_come_from_the_table(tmp_path):
+    table = torch.randn(len(WORDS), 4)
+    tokens = TaskEncoder(tmp_path, write_task_files(tmp_path, table, {"pick the cube": PICK}))
+    rows, length = tokens("pick the cube")
+    assert length.tolist() == [5] and rows.shape == (6, 4) and rows.dtype == np.float32
+    np.testing.assert_array_equal(rows[:5], table[PICK].numpy())
+    np.testing.assert_array_equal(rows[5:], 0)
+
+
+def test_a_new_task_is_tokenized_once(tmp_path, monkeypatch):
+    tokens = TaskEncoder(
+        tmp_path, write_task_files(tmp_path, torch.randn(len(WORDS), 4), {"pick the cube": PICK})
+    )
+    calls = []
+    tokenize = task_tokens_module.tokenize
+    monkeypatch.setattr(task_tokens_module, "tokenize", lambda *args: calls.append(args) or tokenize(*args))
+    # A task that cleans to the prompt of a known one needs no tokenizer either.
+    assert tokens.ids("pick the cube") == PICK and tokens.ids(" pick_the cube") == PICK and not calls
+    assert tokens.ids("place_the box") == PLACE
+    assert tokens.ids("place the box") == PLACE and len(calls) == 1
+    # "task: pick the cube then ." is exactly the budget of 6 tokens.
+    tokens.ids("pick the cube then")
+    with pytest.raises(ValueError, match="at most 6"):
+        tokens.ids("pick the cube and then place it")
+
+
+@pytest.mark.parametrize("ids", [[0, 2, len(WORDS)], [0, -1]])
+def test_known_ids_outside_the_table_are_refused(tmp_path, ids):
+    tokens = TaskEncoder(tmp_path, write_task_files(tmp_path, torch.randn(len(WORDS), 4), {"pick it": ids}))
+    with pytest.raises(ValueError, match="embedding table of 10 rows does not hold"):
+        tokens("pick it")
+
+
+def test_a_new_task_without_the_tokenizers_package_names_the_install(tmp_path, monkeypatch):
+    tokens = TaskEncoder(
+        tmp_path, write_task_files(tmp_path, torch.randn(len(WORDS), 4), {"pick the cube": PICK})
+    )
+    monkeypatch.setitem(sys.modules, "tokenizers", None)
+    assert tokens.ids("pick the cube") == PICK
+    with pytest.raises(ValueError, match='pip install "tokenizers'):
+        tokens.ids("place the box")
+
+
+@pytest.mark.parametrize(
+    "known", [{"pick the cube": [0, 2]}, {"pick the cube": PICK, "place the box": [0, 3]}]
+)
+def test_a_tokenizer_that_splits_any_known_task_differently_is_refused(tmp_path, known):
+    tokens = TaskEncoder(tmp_path, write_task_files(tmp_path, torch.randn(len(WORDS), 4), known))
+    with pytest.raises(ValueError, match="splits the tasks known at export into other tokens"):
+        tokens.ids("pick it")
+
+
+def test_engine_refuses_a_task_a_bundle_without_a_tokenizer_does_not_know(tmp_path):
+    path, table = task_bundle(tmp_path)
+    (path / TOKENIZER).unlink()
+    state = np.array([1.0, 2.0], np.float32)
+    with pytest.raises(ValueError, match="runs only the tasks known at export"):
+        BundleEngine(Bundle.read(path), task="pick it")
+    engine = BundleEngine(Bundle.read(path), task="place the box")
+    with pytest.raises(ValueError, match="runs only the tasks known at export"):
+        engine.set_task("pick it")
+    assert engine.task == "place the box"
+    engine.set_task("pick the cube")
+    np.testing.assert_allclose(engine.get_action({OBS_STATE: state}), expected(state, table, PICK), rtol=1e-5)
+
+
+def test_task_tokens_without_a_known_task_or_with_a_table_of_another_dtype_are_refused(tmp_path):
+    spec = write_task_files(tmp_path, torch.randn(len(WORDS), 4), {})
+    with pytest.raises(ValueError, match="list no known task"):
+        TaskEncoder(tmp_path, spec)
+    spec = write_task_files(tmp_path, torch.randn(len(WORDS), 4).half(), {"pick the cube": PICK})
+    with pytest.raises(ValueError, match="holds F16 embeddings; expected BF16 or F32"):
+        TaskEncoder(tmp_path, spec)
+
+
+def test_task_rows_are_made_without_torch(tmp_path):
+    """A known task and a new one, which the bundle's tokenizer splits."""
+    spec = write_task_files(tmp_path, torch.randn(len(WORDS), 4), {"pick the cube": PICK})
+    assert_runs_without_torch(
+        """
+        import json
+        import sys
+        from pathlib import Path
+
+        from lerobot.bundle.manifest import TaskTokens
+        from lerobot.bundle.task_tokens import TaskEncoder
+
+        encoder = TaskEncoder(Path(sys.argv[1]), TaskTokens(**json.loads(sys.argv[2])))
+        lengths = [encoder(task)[1].tolist() for task in ("pick the cube", "place_the box")]
+        assert lengths == [[5], [5]], lengths
+        """,
+        str(tmp_path),
+        json.dumps(asdict(spec)),
+    )
+
+
+class TaskScale(nn.Module):
+    """Actions that depend on the task: the state times the sum of the task's rows, plus its token count. Each
+    chunk holds two of them."""
+
+    def forward(self, state: Tensor, embeddings: Tensor, length: Tensor) -> Tensor:
+        return (state * embeddings.sum() + length.float())[None].expand(2, -1)
+
+
+def expected(state: np.ndarray, table: Tensor, ids: list[int]) -> np.ndarray:
+    """The action TaskScale computes for the task of the token `ids`."""
+    return state * table[ids].sum().item() + len(ids)
+
+
+def task_bundle(tmp_path):
+    frame = {OBS_STATE: np.array([1.0, 2.0], np.float32)}
+    # Seeded, so that no expected action lands near zero, where rtol=1e-5 is finer than float32 rounding.
+    table = torch.randn(len(WORDS), 4, generator=torch.Generator().manual_seed(1))
+    rows = torch.zeros(6, 4)
+    rows[:5] = table[PICK]
+    bundle = make_bundle(
+        tmp_path / "bundle",
+        TaskScale(),
+        {**frame, TASK_EMBEDDINGS: rows.numpy(), TASK_LENGTH: np.array([5])},
+        task="pick the cube",
+    )
+    spec = write_task_files(bundle.path, table, {"pick the cube": PICK, "place the box": PLACE})
+    data = json.loads((bundle.path / MANIFEST).read_text())
+    data["task_tokens"] = asdict(spec)
+    # The test case holds the frame only; the engine makes the task's values.
+    case = load_file(bundle.path / TEST_CASE)
+    del case[TASK_EMBEDDINGS], case[TASK_LENGTH]
+    save_numpy(case, bundle.path / TEST_CASE)
+    (bundle.path / MANIFEST).write_text(json.dumps(data))
+    return bundle.path, table
+
+
+def test_engine_runs_the_task_it_is_given(tmp_path, monkeypatch):
+    path, table = task_bundle(tmp_path)
+    state = np.array([1.0, 2.0], np.float32)
+    pick, place, pick_it = (expected(state, table, ids) for ids in (PICK, PLACE, PICK_IT))
+    np.testing.assert_allclose(
+        BundleEngine(Bundle.read(path)).get_action({OBS_STATE: state}), pick, rtol=1e-5
+    )
+    engine = BundleEngine(Bundle.read(path), task="place_the box")
+    np.testing.assert_allclose(engine.get_action({OBS_STATE: state}), place, rtol=1e-5)
+    with pytest.raises(ValueError, match="tokens long"):
+        BundleEngine(Bundle.read(path), task="pick the cube and then place it")
+    # The rest of the old task's chunk is dropped, as `SyncInferenceEngine` drops it.
+    engine.set_task("pick the cube")
+    np.testing.assert_allclose(engine.get_action({OBS_STATE: state}), pick, rtol=1e-5)
+    # A task over the budget is refused, and the engine keeps running the one it had.
+    with pytest.raises(ValueError, match="tokens long"):
+        engine.set_task("pick the cube and then place it")
+    assert engine.task == "pick the cube"
+    np.testing.assert_allclose(engine.predict_chunk({OBS_STATE: state}), [pick, pick], rtol=1e-5)
+    # A task of another token count, so the programs read its length too.
+    engine.set_task("pick it")
+    np.testing.assert_allclose(engine.predict_chunk({OBS_STATE: state}), [pick_it, pick_it], rtol=1e-5)
+
+    # A task whose values fail to reach a program is refused too, also after a reset.
+    def out_of_memory(values):
+        raise MemoryError("the device is out of memory")
+
+    with monkeypatch.context() as patch, pytest.raises(MemoryError):
+        patch.setattr(engine, "_place", out_of_memory)
+        engine.set_task("place_the box")
+    engine.reset()
+    assert engine.task == "pick it"
+    np.testing.assert_allclose(engine.predict_chunk({OBS_STATE: state}), [pick_it, pick_it], rtol=1e-5)
+
+
+def test_engine_refuses_an_exported_task_longer_than_the_programs_take(tmp_path):
+    path, _ = task_bundle(tmp_path)
+    data = json.loads((path / MANIFEST).read_text())
+    data["task_tokens"]["max_tokens"] = 4
+    (path / MANIFEST).write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="'pick the cube' is 5 tokens long"):
+        BundleEngine(Bundle.read(path), task="pick it")
+
+
+def test_engine_refuses_a_bundle_for_another_gpu_before_it_tokenizes_a_task(tmp_path, monkeypatch):
+    path, _ = task_bundle(tmp_path)
+    data = json.loads((path / MANIFEST).read_text())
+    data["target"] = {"gpu": "Orin", "compute_capability": "8.7"}
+    (path / MANIFEST).write_text(json.dumps(data))
+    monkeypatch.setattr(target_module, "cuda_gpu", lambda: ("H100", "9.0"))
+    monkeypatch.setattr(task_tokens_module, "tokenize", lambda *args: pytest.fail("tokenized"))
+    with pytest.raises(RuntimeError, match="built for Orin"):
+        BundleEngine(Bundle.read(path), task="pick it")
+
+
+def test_engine_places_the_task_values_once(tmp_path, monkeypatch):
+    path, _ = task_bundle(tmp_path)
+    placed = record_places(monkeypatch)
+    engine = BundleEngine(Bundle.read(path), task="place_the box")
+    loaded = len(placed)
+    for _ in range(3):
+        engine.reset()
+        engine.get_action({OBS_STATE: np.array([1.0, 2.0], np.float32)})
+    # At load: the test case's state and task, then the run's task once. Each chunk copies only the state.
+    assert Counter(placed[:loaded]) == Counter([(2,), (6, 4), (1,), (6, 4), (1,)])
+    assert placed[loaded:] == [(2,)] * 3
+    # The exported task, which the test case ran, is not placed again.
+    del placed[:]
+    BundleEngine(Bundle.read(path))
+    assert Counter(placed) == Counter([(2,), (6, 4), (1,)])
