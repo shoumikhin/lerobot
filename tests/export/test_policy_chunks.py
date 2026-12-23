@@ -38,6 +38,7 @@ from tests.export import (  # noqa: E402
     tiny_pi0,
     tiny_pi05,
     tiny_smolvla,
+    tiny_vla_jepa,
 )
 from tests.export.torch_backend import export_in_this_process, play_beside_policy  # noqa: E402
 
@@ -85,6 +86,14 @@ def save_smolvla(folder: Path, patch: pytest.MonkeyPatch) -> Path:
 def save_lawam(use_state: bool) -> Callable[[Path, pytest.MonkeyPatch], Path]:
     def save(folder: Path, patch: pytest.MonkeyPatch) -> Path:
         tiny_lawam.save_checkpoint(folder / "checkpoint", patch, use_state=use_state)
+        return folder / "checkpoint"
+
+    return save
+
+
+def save_vla_jepa(relative_actions: bool) -> Callable[[Path, pytest.MonkeyPatch], Path]:
+    def save(folder: Path, patch: pytest.MonkeyPatch) -> Path:
+        tiny_vla_jepa.save_checkpoint(folder / "checkpoint", relative_actions=relative_actions)
         return folder / "checkpoint"
 
     return save
@@ -182,12 +191,12 @@ PI0 = Chain(
 )
 LAWAM_BACKEND = "model.policy_backend"
 LAWAM_TEXT = f"{LAWAM_BACKEND}.vlm.model.language_model"
-# The text embedding table stays out of the embed program of LaWAM, which holds the prompt's embeddings.
+# The text embedding tables stay out of the embed programs of LaWAM and VLA-JEPA, which hold the prompt's embeddings.
 LAWAM = Chain(
     save_lawam(use_state=True),
     tasks=(TASK,),
     programs=["actions", "embed", "image_features", "language_model_0", "language_model_1"],
-    # The actions of this random tiny LaWAM hardly follow their images and prompt.
+    # The actions of this random tiny LaWAM, and of the VLA-JEPA below, hardly follow their images and prompt.
     args=("--tolerance=1e-6",),
     tiny=tiny_lawam.use_tiny_lawam,
     lora=["proj_out_1"],
@@ -206,6 +215,21 @@ LAWAM = Chain(
     ),
     marks=(DIFFUSERS,),
 )
+VLA_JEPA_QWEN = "model.qwen.model.model"
+VLA_JEPA = Chain(
+    save_vla_jepa(relative_actions=False),
+    tasks=(TASK,),
+    programs=["actions", "embed", "language_model_0"],
+    args=("--tolerance=1e-6",),
+    check=programs_hold_only_their_weights(
+        {
+            "embed": (f"{VLA_JEPA_QWEN}.visual",),
+            "language_model_0": (f"{VLA_JEPA_QWEN}.language_model.layers",),
+            "actions": ("model.action_model",),
+        }
+    ),
+    marks=(DIFFUSERS,),
+)
 CHAINS = {
     "pi05_absolute": PI05,
     "pi05_relative": replace(PI05, save=save_pi05(relative_actions=True), lora=None),
@@ -219,6 +243,8 @@ CHAINS = {
     ),
     "lawam": LAWAM,
     "lawam_no_state": replace(LAWAM, save=save_lawam(use_state=False), lora=None),
+    "vla_jepa": VLA_JEPA,
+    "vla_jepa_relative": replace(VLA_JEPA, save=save_vla_jepa(relative_actions=True)),
 }
 
 

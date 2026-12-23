@@ -245,6 +245,10 @@ lerobot-train \
 
 If you want to change `world_model_num_views` to a value other than 2, load the checkpoint with `strict=False` and reinitialize `model.video_predictor.predictor_embed` for the new `embed_dim`. All other predictor block weights (attention, MLP, norm, output projection) are camera-count-agnostic and can be reused from the pretrained checkpoint.
 
+## Export
+
+Export a trained VLA-JEPA with [`lerobot-export`](./export).
+
 ---
 
 ## Citation
