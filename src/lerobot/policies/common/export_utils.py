@@ -18,12 +18,71 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
-from torch import nn
+import torch
+from torch import Tensor, nn
+from torch.nn.modules.module import register_module_parameter_registration_hook
 
 if TYPE_CHECKING:
     from lerobot.policies import PreTrainedPolicy
+
+
+@contextmanager
+def parameters_on_meta() -> Iterator[None]:
+    """Give the modules built inside no memory for their weights. Their buffers, like rotary tables, stay real."""
+
+    def to_meta(module: nn.Module, name: str, weight: nn.Parameter) -> nn.Parameter | None:
+        # None keeps the weight as it is, so one that two modules share stays shared.
+        return None if weight.is_meta else nn.Parameter(weight.to("meta"), requires_grad=weight.requires_grad)
+
+    hook = register_module_parameter_registration_hook(to_meta)
+    try:
+        yield
+    finally:
+        hook.remove()
+
+
+def load_modules(
+    policy: nn.Module, checkpoint: Mapping[str, Tensor], modules: Iterable[str], device: str
+) -> None:
+    """Load only `modules` of a `policy` built under `parameters_on_meta`, and replace its other modules by None.
+
+    So one part of a policy too large for the machine's memory can be exported, with only its own weights. The
+    tensors of `checkpoint` may still point into the file: only those of `modules` are read.
+    """
+    prefixes = tuple(f"{name}." for name in modules)
+    own = policy.state_dict(keep_vars=True)
+    wanted = {name: tensor for name, tensor in own.items() if name.startswith(prefixes)}
+    # By tensor, since a saved checkpoint holds a weight that two modules share under one of its names only.
+    saved = {id(own[name]): tensor for name, tensor in checkpoint.items() if name in own}
+    lacking = [name for name, tensor in wanted.items() if id(tensor) not in saved]
+    if lacking:
+        raise RuntimeError(f"The checkpoint lacks {', '.join(lacking)}.")
+    # Copied before the move: a copy from the file straight to a Jetson's GPU keeps the pages it read in memory.
+    # The largest first, while there is still room for both of its copies.
+    loaded: dict[int, Tensor] = {}
+    for tensor in sorted(wanted.values(), key=lambda tensor: tensor.nbytes, reverse=True):
+        if id(tensor) not in loaded:
+            loaded[id(tensor)] = saved[id(tensor)].to(tensor.dtype, copy=True).to(device)
+    weights = {name: loaded[id(tensor)] for name, tensor in wanted.items()}
+    policy.load_state_dict(weights, strict=False, assign=True)
+    _drop_unloaded(policy)
+    policy.to(device).eval()
+
+
+def _drop_unloaded(module: nn.Module) -> None:
+    for name, weight in list(module.named_parameters(recurse=False)):
+        if weight.is_meta:
+            setattr(module, name, None)
+    for name, child in list(module.named_children()):
+        weights = list(child.parameters())
+        if weights and all(weight.is_meta for weight in weights):
+            setattr(module, name, None)
+        else:
+            _drop_unloaded(child)
 
 
 class PolicyPart(nn.Module):
@@ -41,3 +100,14 @@ class PolicyPart(nn.Module):
         self.weights = nn.ModuleDict(
             {name.replace(".", "__"): policy.get_submodule(name) for name in modules}
         )
+
+
+def hold_linear_weights_in_bfloat16(module: nn.Module) -> None:
+    """Store the linear layers of `module`, which runs them only under bfloat16 autocast, in bfloat16.
+
+    Autocast casts a float32 linear layer's weight to bfloat16 on every call, so this is the same arithmetic
+    without a float32 copy of the weights in the program.
+    """
+    for layer in module.modules():
+        if isinstance(layer, nn.Linear):
+            layer.to(torch.bfloat16)

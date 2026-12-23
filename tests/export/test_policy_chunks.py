@@ -16,9 +16,10 @@
 backend: for a new frame and each task, the bundle plays the chunk that the PyTorch policy predicts from the
 same noise."""
 
+import shutil
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -32,6 +33,7 @@ from lerobot.configs import PreTrainedConfig  # noqa: E402
 from lerobot.policies import make_pre_post_processors  # noqa: E402
 from lerobot.policies.factory import get_policy_class  # noqa: E402
 from tests.export import (  # noqa: E402
+    tiny_pi05,
     tiny_smolvla,
 )
 from tests.export.torch_backend import export_in_this_process, play_beside_policy  # noqa: E402
@@ -56,6 +58,14 @@ class Chain:
     lora: list[str] | None = None
     check: Callable[[torch.nn.Module, Bundle], None] | None = None
     marks: tuple[pytest.MarkDecorator, ...] = ()
+
+
+def save_pi05(relative_actions: bool) -> Callable[[Path, pytest.MonkeyPatch], Path]:
+    def save(folder: Path, patch: pytest.MonkeyPatch) -> Path:
+        tiny_pi05.save_checkpoint(folder / "checkpoint", patch, relative_actions=relative_actions)
+        return folder / "checkpoint"
+
+    return save
 
 
 def save_smolvla(folder: Path, patch: pytest.MonkeyPatch) -> Path:
@@ -92,7 +102,20 @@ def programs_hold_only_their_weights(
     return check
 
 
+PALIGEMMA = "model.paligemma_with_expert.paligemma.model"
+LAYERS = f"{PALIGEMMA}.language_model.layers"
+# The embedding table stays out of the embed program, which holds the rows of the task's tokens instead.
+PALIGEMMA_PARTS = {
+    "embed": (f"{PALIGEMMA}.vision_tower", f"{PALIGEMMA}.multi_modal_projector"),
+    "language_model_0": (f"{LAYERS}.0", f"{LAYERS}.1", f"{LAYERS}.2"),
+    "language_model_1": (f"{LAYERS}.3",),
+}
+EXPERT = "model.paligemma_with_expert.gemma_expert.model"
 ACTION_PROJECTIONS = ("model.action_in_proj", "model.action_out_proj")
+# pi0.5's step holds a table of each timestep's adaptive norms instead of the time MLP and the norms' layers.
+pi05_programs_hold_only_their_weights = programs_hold_only_their_weights(
+    PALIGEMMA_PARTS | {"step": (EXPERT, *ACTION_PROJECTIONS)}, transformed=("norm.dense",)
+)
 VLM = "model.vlm_with_expert.vlm.model"
 smolvla_programs_hold_only_their_weights = programs_hold_only_their_weights(
     {
@@ -111,7 +134,19 @@ smolvla_programs_hold_only_their_weights = programs_hold_only_their_weights(
         ),
     }
 )
+
+
+PI05 = Chain(
+    save_pi05(relative_actions=False),
+    tasks=(TASK, "open_the drawer\n"),
+    programs=["actions", "embed", "language_model_0", "language_model_1", "step"],
+    tiny=tiny_pi05.use_tiny_pi05,
+    lora=["action_out_proj"],
+    check=pi05_programs_hold_only_their_weights,
+)
 CHAINS = {
+    "pi05_absolute": PI05,
+    "pi05_relative": replace(PI05, save=save_pi05(relative_actions=True), lora=None),
     "smolvla": Chain(
         save_smolvla,
         tasks=(TASK,),
@@ -152,3 +187,22 @@ def test_the_bundle_plays_the_chunk_the_policy_predicts(exported, monkeypatch):
     assert sorted(bundle.manifest.programs) == chain.programs
     if chain.check is not None:
         chain.check(policy, bundle)
+
+
+@pytest.mark.parametrize(
+    "name", [pytest.param(name, marks=chain.marks) for name, chain in CHAINS.items() if chain.lora]
+)
+def test_the_export_refuses_a_peft_adapter(name, tmp_path, monkeypatch):
+    peft = pytest.importorskip("peft")
+    chain = CHAINS[name]
+    checkpoint, adapter = chain.save(tmp_path, monkeypatch), tmp_path / "adapter"
+    # What PEFT training saves: the config and processors, and an adapter in place of model.safetensors.
+    shutil.copytree(checkpoint, adapter, ignore=shutil.ignore_patterns("model.safetensors"))
+    peft.LoraConfig(target_modules=chain.lora, base_model_name_or_path=str(checkpoint)).save_pretrained(
+        adapter
+    )
+    config = PreTrainedConfig.from_pretrained(checkpoint)
+    config.use_peft = True
+    config.save_pretrained(adapter)
+    with pytest.raises(ValueError, match="is a PEFT adapter"):
+        export_in_this_process(adapter, tmp_path / "bundle", f"--task={chain.tasks[0]}")
