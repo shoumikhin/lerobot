@@ -1075,16 +1075,19 @@ class Cosmos3VFMNetwork(nn.Module):
             Float32 latents `[batch, z_dim, latent_frames, latent_height, latent_width]`, normalized with the
             channel statistics of the VAE.
         """
-        latents = self.vae.encode(pixel_values_videos_gen.to(self.vae.dtype)).latent_dist.mode()
-        mean = latents.new_tensor(self.vae.config.latents_mean).view(1, -1, 1, 1, 1)
-        inv_std = 1.0 / latents.new_tensor(self.vae.config.latents_std).view(1, -1, 1, 1, 1)
-        latents = (latents - mean) * inv_std
         if not (video_grid_thw_gen == video_grid_thw_gen[0]).all():
             raise ValueError(
                 f"All samples of a batch need the same latent grid, got {video_grid_thw_gen.tolist()}"
             )
         _, height, width = video_grid_thw_gen[0].tolist()
-        return latents[..., :height, :width].float()
+        return self.encode_content(pixel_values_videos_gen, height, width)
+
+    def encode_content(self, pixel_values_videos_gen: Tensor, height: int, width: int) -> Tensor:
+        """What `encode_video` returns for frames whose content is `height` by `width` latents."""
+        latents = self.vae.encode(pixel_values_videos_gen.to(self.vae.dtype)).latent_dist.mode()
+        mean = latents.new_tensor(self.vae.config.latents_mean).view(1, -1, 1, 1, 1)
+        inv_std = 1.0 / latents.new_tensor(self.vae.config.latents_std).view(1, -1, 1, 1, 1)
+        return ((latents - mean) * inv_std)[..., :height, :width].float()
 
     @torch.no_grad()
     def decode_video(self, video_latents: Tensor) -> Tensor:
@@ -1383,8 +1386,10 @@ class DomainAwareLinear(nn.Module):
             weight = self.fc.weight[0].view(self.input_size, self.output_size)
             return x @ weight + self.bias.weight[0]
 
-        # Grouped matrix multiplication on PyTorch 2.10 and newer, bmm before.
-        if hasattr(F, "grouped_mm") and x.is_cuda and x.dtype == torch.bfloat16:
+        # Grouped matrix multiplication on PyTorch 2.10 and newer, bmm before and in an exported program, whose
+        # compilers do not take the grouped one.
+        grouped = hasattr(F, "grouped_mm") and not torch.compiler.is_exporting()
+        if grouped and x.is_cuda and x.dtype == torch.bfloat16:
             return self._grouped_linear(x, domain_id)
 
         batch_size = domain_id.shape[0]
