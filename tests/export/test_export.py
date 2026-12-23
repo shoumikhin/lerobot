@@ -1090,7 +1090,7 @@ def test_the_compile_step_removes_the_traced_part_before_the_backend_writes_its_
     assert traced == [False]
 
 
-@pytest.mark.parametrize("backend", ["executorch_xnnpack"])
+@pytest.mark.parametrize("backend", ["executorch_coreml", "executorch_xnnpack"])
 def test_only_a_backend_without_bfloat16_gets_a_bfloat16_part_in_float32(backend, tmp_path, monkeypatch):
     class Half(torch.nn.Module):
         def __init__(self):
@@ -1582,7 +1582,9 @@ export([*sys.argv[2:], f"--output_dir={tempfile.mkdtemp(dir=sys.argv[1])}/b"])
 def test_a_backend_compiles_a_program_that_it_runs(backend, tmp_path):
     from lerobot.bundle.executorch import ExecuTorchProgram
 
-    config = ExportBackendConfig.get_choice_class(backend)()
+    # Test machines may have no GPU or Neural Engine for Core ML.
+    options = {"executorch_coreml": {"compute_units": "cpu_only"}}
+    config = ExportBackendConfig.get_choice_class(backend)(**options.get(backend, {}))
     try:
         config.check()
     except (ImportError, ValueError) as error:

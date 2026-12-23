@@ -15,6 +15,7 @@
 """The compilers `lerobot-export` can use. Importing this package registers them with `--backend.type`."""
 
 from . import (
+    executorch_coreml,
     executorch_cuda,
     executorch_openvino,
     executorch_tensorrt,
