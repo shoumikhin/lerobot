@@ -27,6 +27,7 @@ from lerobot.bundle import EXECUTORCH_PACKAGE
 from ..configs import ExportBackendConfig
 
 if TYPE_CHECKING:
+    from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
     from executorch.exir import EdgeCompileConfig, ExecutorchBackendConfig, ExecutorchProgramManager
     from executorch.exir.backend.partitioner import Partitioner
     from torch.export import ExportedProgram
@@ -112,3 +113,34 @@ def lower(
     with path.open("wb") as file:
         compiled.write_to_file(file)
     return compiled
+
+
+def gpu_memory_config() -> ExecutorchBackendConfig:
+    """Keep a program's inputs and outputs in GPU memory, so a program reads an earlier one's outputs in place."""
+    from executorch.exir import ExecutorchBackendConfig
+    from executorch.exir.passes.memory_planning_pass import MemoryPlanningPass
+    from executorch.exir.passes.propagate_device_pass import PropagateDeviceConfig
+
+    return ExecutorchBackendConfig(
+        propagate_device_config=PropagateDeviceConfig(
+            skip_h2d_for_method_inputs=True, skip_d2h_for_method_outputs=True
+        ),
+        enable_non_cpu_memory_planning=True,
+        memory_planning_pass=MemoryPlanningPass(alloc_graph_input=False, alloc_graph_output=False),
+    )
+
+
+def cuda_partitioner(name: str) -> CudaPartitioner:
+    """The partitioner that hands ExecuTorch's CUDA backend what it takes of the part `name`.
+
+    The backend names the part's weights file after the part.
+    """
+    from executorch.backends.cuda.cuda_backend import CudaBackend
+    from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
+
+    return CudaPartitioner(
+        [
+            CudaBackend.generate_method_name_compile_spec("forward"),
+            CudaBackend.generate_data_name_compile_spec(name),
+        ]
+    )

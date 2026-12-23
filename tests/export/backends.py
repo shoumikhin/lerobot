@@ -19,12 +19,19 @@ a CUDA GPU for a CUDA backend, so the test is marked `executorch` and `gpu` whet
 `tests/conftest.py`).
 """
 
+import importlib
+import importlib.util
+import os
+import subprocess
+import sys
+import warnings
 from importlib.metadata import PackageNotFoundError, version
 
 import pytest
 import torch
 from packaging.version import Version
 
+from lerobot.bundle.executorch import TENSOR_OUTPUT
 from lerobot.utils.import_utils import is_package_available
 
 
@@ -35,10 +42,65 @@ def _installed(package: str) -> str:
         return "none"
 
 
+def _backend_runs(name: str) -> bool:
+    """Whether the installed ExecuTorch says its backend `name` is available on this machine.
+
+    Asked in a new process: this module loads before conftest.py calls `prepare()`, and ExecuTorch's bindings
+    read their result type once, when they load. The new process asks for ExecuTorch's own tensors, so it does
+    not load PyTorch.
+    """
+    code = (
+        "from executorch.runtime import Runtime; "
+        f"print(Runtime.get().backend_registry.is_available({name!r}))"
+    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-P", "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={**os.environ, TENSOR_OUTPUT: "executorch"},
+        )
+    except subprocess.TimeoutExpired:
+        warnings.warn(f"ExecuTorch did not say within 60 s whether {name} is available.", stacklevel=2)
+        return False
+    if result.returncode:
+        warnings.warn(f"ExecuTorch could not say whether {name} is available:\n{result.stderr}", stacklevel=2)
+        return False
+    return result.stdout.strip() == "True"
+
+
+# ExecuTorch's CUDA compiler imports Triton, which PyTorch's builds for Windows and for the CPU lack.
+def _cuda_compiler_imports() -> bool:
+    try:
+        importlib.import_module("executorch.backends.cuda.cuda_partitioner")
+    except ImportError:
+        return False
+    return True
+
+
 # ExecuTorch 1.6 reads programs traced by PyTorch 2.15 or newer.
 EXECUTORCH = is_package_available("executorch") and Version(torch.__version__).release >= (2, 15)
-INSTALLED = f"installed: PyTorch {torch.__version__}, ExecuTorch {_installed('executorch')}"
+# ExecuTorch's CPU build, from PyTorch's CPU index, has the CUDA backend's compiler but not its runtime.
+EXECUTORCH_CUDA = (
+    EXECUTORCH and torch.cuda.is_available() and _cuda_compiler_imports() and _backend_runs("CudaBackend")
+)
+EXECUTORCH_TENSORRT = (
+    EXECUTORCH_CUDA
+    and is_package_available("torch_tensorrt")
+    and is_package_available("torch_tensorrt_executorch_runtime")
+)
+INSTALLED = (
+    f"installed: PyTorch {torch.__version__}, ExecuTorch {_installed('executorch')}, "
+    f"Torch-TensorRT {_installed('torch-tensorrt')}, its runtime {_installed('torch-tensorrt-executorch-runtime')}"
+)
 
 needs_executorch = pytest.mark.skipif(
     not EXECUTORCH, reason=f"needs ExecuTorch 1.6 and PyTorch 2.15 ({INSTALLED})"
 )
+needs_executorch_tensorrt = pytest.mark.skipif(
+    not EXECUTORCH_TENSORRT,
+    reason="needs a CUDA GPU, ExecuTorch 1.6 built with CUDA, Triton, Torch-TensorRT and "
+    f"torch-tensorrt-executorch-runtime ({INSTALLED})",
+)
+GPU_BACKENDS = ("executorch_tensorrt",)

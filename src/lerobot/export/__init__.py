@@ -19,6 +19,7 @@ holds the files with a manifest and a test case. The run side lives in [`lerobot
 """
 
 from .backends.executorch import EXPORT_EXTRA, ExecuTorchConfig, lower
+from .backends.executorch_tensorrt import ExecuTorchTensorRTConfig, torch_tensorrt_has_setting
 from .configs import ExportBackendConfig, ExportConfig
 from .program_check import ProgramCheck, in_float32
 from .recipe import (
@@ -68,6 +69,7 @@ __all__ = [
     "ChunkActions",
     "EXPORT_EXTRA",
     "ExecuTorchConfig",
+    "ExecuTorchTensorRTConfig",
     "ExportBackendConfig",
     "ExportConfig",
     "ExportRecipe",
@@ -100,6 +102,7 @@ __all__ = [
     "robot_features",
     "split_draws",
     "to_policy_input",
+    "torch_tensorrt_has_setting",
     "whole_policy_fits",
     "with_actions_mask",
 ]

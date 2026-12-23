@@ -69,7 +69,9 @@ from lerobot.scripts.lerobot_export import export
 from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_STATE
 from tests.export import checked_recipe, first_runs_recipe
 from tests.export.backends import (
+    GPU_BACKENDS,
     needs_executorch,
+    needs_executorch_tensorrt,
 )
 from tests.export.plugins import use_plugins
 from tests.export.tiny_act import IMAGE, save_checkpoint
@@ -746,6 +748,15 @@ def test_a_recipe_that_quantizes_its_own_parts_gets_no_backend_quantization():
     part = Part("model", linear, (x,), ["x"], ["y"], check)
     with worker._quantized(cfg, part, SimpleNamespace(quantizations=("fp8",))):
         pass
+
+
+@needs_executorch
+def test_the_backend_probe_says_which_backends_run():
+    """Every ExecuTorch package runs XNNPACK programs; a probe that never says yes skips the GPU tests."""
+    from tests.export import backends
+
+    assert backends._backend_runs("XnnpackBackend")
+    assert not backends._backend_runs("NoSuchBackend")
 
 
 def test_export_refuses_a_checkpoint_that_leaves_a_weight_unfilled(checkpoint, tmp_path):
@@ -1571,6 +1582,7 @@ def test_export_writes_a_bundle_that_plays_like_pytorch_without_importing_torch(
     [
         "torch_test",
         pytest.param("executorch_xnnpack", marks=needs_executorch),
+        pytest.param("executorch_tensorrt", marks=needs_executorch_tensorrt),
     ],
 )
 def test_a_recipe_runs_its_first_chunk_with_a_program_of_its_own(checkpoint, tmp_path, monkeypatch, backend):
@@ -1581,6 +1593,9 @@ def test_a_recipe_runs_its_first_chunk_with_a_program_of_its_own(checkpoint, tmp
     assert manifest.carry == ["noise_total"] and manifest.noise_shape == [4, 1]
     (first,) = manifest.first_runs
     assert first[-1].program == "begin" and manifest.runs[-1].program == "model"
+    # On a GPU every chunk draws its noise first, in a run of its own.
+    draws = [runs[0].outputs == [NOISE] for runs in (first, manifest.runs)]
+    assert draws == [backend in GPU_BACKENDS] * 2
     case = load_file(tmp_path / "b" / TEST_CASE)
     assert (
         case[IMAGE].shape == (9, 32, 32, 3)
