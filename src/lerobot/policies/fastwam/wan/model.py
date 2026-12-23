@@ -36,6 +36,17 @@ def rope_params(max_seq_len, dim, theta=10000):
     return freqs
 
 
+def rotate(pairs, freqs):
+    """Turn `pairs`, real numbers `[..., 2]`, by the complex unit numbers `freqs`.
+
+    An exported program does it with real numbers in float32: few backends take float64 or complex numbers.
+    """
+    if torch.compiler.is_exporting():
+        (x, y), (cos, sin) = pairs.float().unbind(-1), torch.view_as_real(freqs).float().unbind(-1)
+        return torch.stack([x * cos - y * sin, x * sin + y * cos], dim=-1)
+    return torch.view_as_real(torch.view_as_complex(pairs.to(freqs.real.dtype)) * freqs)
+
+
 @torch.amp.autocast("cuda", enabled=False)
 def rope_apply(x, grid_sizes, freqs):
     n, c = x.size(2), x.size(3) // 2
@@ -49,7 +60,6 @@ def rope_apply(x, grid_sizes, freqs):
         seq_len = f * h * w
 
         # precompute multipliers
-        x_i = torch.view_as_complex(x[i, :seq_len].to(torch.float64).reshape(seq_len, n, -1, 2))
         freqs_i = torch.cat(
             [
                 freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
@@ -60,7 +70,7 @@ def rope_apply(x, grid_sizes, freqs):
         ).reshape(seq_len, 1, -1)
 
         # apply rotary embedding
-        x_i = torch.view_as_real(x_i * freqs_i).flatten(2)
+        x_i = rotate(x[i, :seq_len].reshape(seq_len, n, -1, 2), freqs_i).flatten(2)
         x_i = torch.cat([x_i, x[i, seq_len:]])
 
         # append to collection

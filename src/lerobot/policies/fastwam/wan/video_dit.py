@@ -28,6 +28,7 @@ from .model import (
     WanRMSNorm,
     rope_apply,
     rope_params,
+    rotate,
     sinusoidal_embedding_1d,
 )
 
@@ -298,19 +299,16 @@ def retract_video_rope(
                     multiplier[:, start : start + axis_count] * action_freqs[tau, start : start + axis_count]
                 )
             start += axis_count
-        keys_i = keys[i, :seq_len_i].to(torch.float64)
-        # [S_i, H, c] complex rotary pairs (heads dim -1, mirroring rope_apply's reshape)
-        pairs = torch.view_as_complex(keys_i.reshape(seq_len_i, -1, c, 2))
-        pairs = pairs * multiplier.unsqueeze(1)
-        out[i, :seq_len_i] = torch.view_as_real(pairs).flatten(1).to(keys.dtype)
+        # [S_i, H, c, 2] rotary pairs (heads dim -1, mirroring rope_apply's reshape)
+        pairs = rotate(keys[i, :seq_len_i].reshape(seq_len_i, -1, c, 2), multiplier.unsqueeze(1))
+        out[i, :seq_len_i] = pairs.flatten(1).to(keys.dtype)
     return out
 
 
 def apply_dense_rope(x: torch.Tensor, freqs: torch.Tensor, num_heads: int) -> torch.Tensor:
     x = rearrange(x, "b s (n d) -> b s n d", n=num_heads)
-    x_out = torch.view_as_complex(x.to(torch.float32).reshape(x.shape[0], x.shape[1], x.shape[2], -1, 2))
     freqs = freqs.to(torch.complex64) if freqs.device.type == "npu" else freqs
-    x_out = torch.view_as_real(x_out * freqs).flatten(2)
+    x_out = rotate(x.reshape(x.shape[0], x.shape[1], x.shape[2], -1, 2), freqs).flatten(2)
     return x_out.to(x.dtype)
 
 

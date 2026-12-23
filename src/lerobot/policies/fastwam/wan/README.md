@@ -29,6 +29,8 @@ UMT5 text encoder, and tokenizer are no longer vendored - they come from
 
 - `Float32Linear` in `model.py` runs Wan's time embedding and head in float32 where
   CUDA autocast does not reach, as on the CPU.
+- `rotate` in `model.py` applies the rotary embeddings, with real numbers in an
+  exported program.
 - `video_dit.py` builds on `model` (`sinusoidal_embedding_1d`, `rope_params`,
   `rope_apply`, …) and computes attention with SDPA (`fastwam_masked_attention`). Its
   `WanContinuousFlowMatchScheduler` uses `get_sampling_sigmas` for Wan-compatible
