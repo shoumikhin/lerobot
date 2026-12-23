@@ -58,6 +58,13 @@ class Recipe:
 RECIPES = {
     "wall_x": Recipe("tests.policies.wall_x.export_stand_in", reads_task=True),
     "gaussian_actor": Recipe("tests.export.test_export_gaussian_actor", marks=(OLD_TORCH,)),
+    # Bins 0, 5 and 192: numbers of one, one and three digits, where the checked frames' take three each.
+    "fineart_vla": Recipe(
+        "tests.policies.fineart_vla.export_stand_in",
+        ("monkeypatch",),
+        state=[-1.0, -0.96, 0.5],
+        reads_task=True,
+    ),
     "eo1": Recipe("tests.policies.eo1.export_stand_in", ("monkeypatch",), cuda=True),
     # Bins 0, 5 and 191: numbers of one, one and three digits, where the checked frames' take three each.
     "dm05": Recipe(
@@ -126,6 +133,7 @@ def test_the_exported_program_computes_what_the_policy_does(request, name, devic
             "use_fast_processor=True",
             id="eo1-fast-processor",
         ),
+        pytest.param("fineart_vla", {"text_recipe": False}, "has no text recipe", id="fineart-no-recipe"),
         pytest.param(
             "molmoact2",
             {"action_mode": "both", "inference_action_mode": "discrete"},
@@ -144,6 +152,7 @@ def test_the_recipe_refuses_what_its_program_cannot_compute(request, name, chang
     [
         pytest.param("dm05", "prompt", "writes another prompt", id="dm05-prompt"),
         pytest.param("dm05", "pixels", "pixel values differ", id="dm05-pixels"),
+        pytest.param("fineart_vla", "prompt", "writes another prompt", id="fineart_vla-prompt"),
     ],
 )
 def test_the_checks_refuse_another_prompt_or_other_pixels(request, monkeypatch, name, broken, error):
