@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Training windows of the single-arm checkpoint: the window structure and the pose helpers.
+"""Training windows of the single-arm checkpoint: the window structure.
 
 Vendored from runwayml/praxis-1-oss at commit 8dad1a4 (``praxis/train/data.py``), the subset
 that does not read files. The DROID file reader of the original (``DroidWindowDataset``) is
@@ -26,12 +26,12 @@ The recipe of the checkpoint, which the LeRobot path keeps:
 * Start: uniform over the frames that hold a window plus a margin of 0.5 s
   (:func:`draw_anchor`; in LeRobot the sampler with ``drop_n_last_frames``).
 * Poses: DROID gives the flange pose ``[x, y, z, roll, pitch, yaw]`` with extrinsic x-y-z
-  Euler angles. :func:`droid_pose8` makes the quaternion with the operations of
+  Euler angles. ``poses.droid7_to_pose8`` makes the quaternion with the operations of
   ``scipy.spatial.transform.Rotation``, so the bits are those of the original data code. The
   gripper is clipped to [0, 1].
 * Actions: the commanded pose of each frame relative to the observed pose at the first frame
   of its chunk (``xyz - xyz_anchor``, ``R @ R_anchor^T``), the gripper absolute
-  (``robot_io.pose8_to_10d``). The proprio is the observed absolute pose at each chunk start.
+  (``poses.pose8_to_10d``). The proprio is the observed absolute pose at each chunk start.
 """
 
 from __future__ import annotations
@@ -42,14 +42,11 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from lerobot.utils.rotation import Rotation
-
 __all__ = [
     "LAST_FRAME_S",
     "MARGIN_S",
     "TrainingWindow",
     "draw_anchor",
-    "droid_pose8",
     "episode_duration",
     "window_fits",
 ]
@@ -79,28 +76,6 @@ class TrainingWindow:
     actions_rel: np.ndarray
     proprio_abs: np.ndarray
     meta: dict
-
-
-# Poses
-# ---------------------------------------------------------------------------
-
-
-def droid_pose8(cartesian: np.ndarray, gripper: np.ndarray) -> np.ndarray:
-    """Convert DROID poses to pose8 rows ``[xyz3, quat_wxyz4, grip1]`` (float32).
-
-    ``cartesian`` is ``(T, 6)``: the flange pose ``[x, y, z, roll, pitch,
-    yaw]`` with extrinsic x-y-z Euler angles. ``gripper`` is ``(T,)``. The
-    pose stays in the flange frame (``pose_frame: "flange"``). The quaternion
-    comes from the Euler angles, the matrix and back
-    (:meth:`lerobot.utils.rotation.Rotation.matrix_to_quat_xyzw`), with the operations and
-    the sign of ``scipy.spatial.transform``. The function clips the gripper
-    to [0, 1].
-    """
-    pose6 = np.asarray(cartesian, dtype=np.float64).reshape(-1, 6)
-    rot = Rotation.euler_xyz_to_matrix(pose6[:, 3:6])
-    quat = Rotation.matrix_to_quat_xyzw(rot)[:, [3, 0, 1, 2]]
-    grip = np.clip(np.asarray(gripper, dtype=np.float64).reshape(-1), 0.0, 1.0)
-    return np.concatenate([pose6[:, :3], quat, grip[:, None]], axis=1).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------

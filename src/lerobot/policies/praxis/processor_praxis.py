@@ -34,9 +34,8 @@ executed chunk, which the session tracks over the rollout. The statistics are th
 checkpoint (`PraxisConfig.model_config["normalization"]`). The frozen text encoder and its
 embedding cache stay in the policy too; the tokenizer step gives it the token ids.
 
-The DROID pose conversions (`droid7_to_pose8`, `pose8_to_droid7`, `pose12_grip_to_droid7`) use the
-scipy-exact rotation helpers of `lerobot.utils.rotation`, so the pose rows have the bits of the
-praxis training data.
+The DROID pose conversions (`droid7_to_pose8`, `command_to_droid7`) repeat the operations of scipy, so
+the pose rows have the bits of the praxis training data.
 """
 
 from __future__ import annotations
@@ -44,7 +43,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-import numpy as np
 import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import Tensor
@@ -64,11 +62,11 @@ from lerobot.processor import (
 )
 from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS, OBS_STATE
 from lerobot.utils.hub import split_hub_reference
-from lerobot.utils.rotation import Rotation
 
 from .configuration_praxis import PRAXIS_ACTION_DIM, PRAXIS_COMMAND_DIM, PRAXIS_POSE_DIM, PraxisConfig
 from .praxis_core import bimanual, so101
-from .praxis_core.robot_io import ASPECT_TOL, aspect_crop, text_encoder_prompt, unit_quat_wxyz_to_matrix
+from .praxis_core.poses import command_to_droid7, droid7_to_pose8
+from .praxis_core.robot_io import ASPECT_TOL, aspect_crop, text_encoder_prompt
 from .praxis_core.single_arm import TILE_CHUNK_FRAMES, _fit_view, canvas_size
 from .praxis_core.text_encoder import PAD_TO_MULTIPLE_OF
 
@@ -77,84 +75,20 @@ __all__ = [
     "PraxisPoseProcessorStep",
     "PraxisTileViewsProcessorStep",
     "PraxisTokenizerProcessorStep",
-    "droid7_to_pose8",
     "make_praxis_pre_post_processors",
-    "pose8_to_droid7",
-    "pose12_grip_to_droid7",
     "tile_views",
 ]
 
 
-# ---------------------------------------------------------------------------
-# DROID pose <-> praxis pose
-# ---------------------------------------------------------------------------
-
-
-def droid7_to_pose8(rows: np.ndarray, clip_grip: bool = True) -> np.ndarray:
-    """Convert ``(..., 7)`` ``[xyz, roll, pitch, yaw, grip]`` rows to float32 pose8 rows.
-
-    The quaternion comes from the Euler angles, the matrix and back (`Rotation.matrix_to_quat_xyzw`), with
-    the sign of ``scipy.spatial.transform``, as in the praxis DROID data code. The gripper is
-    clipped to [0, 1] as the DROID data code does, unless ``clip_grip`` is False: the bimanual rig
-    keeps the gripper value of the rig in its proprio, as its training data and the praxis session do.
-    """
-    a = np.asarray(rows, dtype=np.float64)
-    flat = a.reshape(-1, a.shape[-1])
-    if flat.shape[-1] != PRAXIS_ACTION_DIM:
-        raise ValueError(f"expected rows of 7 values [xyz, rpy, grip], got {a.shape}")
-    rot = Rotation.euler_xyz_to_matrix(flat[:, 3:6])
-    quat = Rotation.matrix_to_quat_xyzw(rot)[:, [3, 0, 1, 2]]
-    grip = np.clip(flat[:, 6:7], 0.0, 1.0) if clip_grip else flat[:, 6:7]
-    out = np.concatenate([flat[:, :3], quat, grip], axis=1).astype(np.float32)
-    return out.reshape(*a.shape[:-1], PRAXIS_POSE_DIM)
-
-
-def pose8_to_droid7(pose8: np.ndarray) -> np.ndarray:
-    """Convert ``(..., 8)`` pose8 rows to float32 ``[xyz, roll, pitch, yaw, grip]`` rows."""
-    a = np.asarray(pose8, dtype=np.float64)
-    flat = a.reshape(-1, a.shape[-1])
-    rot = np.stack([unit_quat_wxyz_to_matrix(q) for q in flat[:, 3:7]])
-    rpy = Rotation.matrix_to_euler_xyz(rot)
-    out = np.concatenate([flat[:, :3], rpy, flat[:, 7:8]], axis=1).astype(np.float32)
-    return out.reshape(*a.shape[:-1], PRAXIS_ACTION_DIM)
-
-
-def pose12_grip_to_droid7(pose12: np.ndarray, grip: float) -> np.ndarray:
-    """Convert one praxis command ``[xyz, R_flat9]`` (row-major) and gripper to a 7-value row."""
-    p = np.asarray(pose12, dtype=np.float64).reshape(12)
-    rpy = Rotation.matrix_to_euler_xyz(p[3:].reshape(1, 3, 3))[0]
-    return np.concatenate([p[:3], rpy, [float(grip)]]).astype(np.float32)
-
-
-def _arms(rows: Tensor | np.ndarray, per_arm: int) -> int:
-    """The arms of rows whose last dim is `per_arm` values per arm (1 or 2), else 0."""
-    dim = int(rows.shape[-1])
-    return dim // per_arm if dim in (per_arm, 2 * per_arm) else 0
+def _is_droid(rows: Any) -> bool:
+    """Whether `rows` are the DROID rows of one arm or two."""
+    return isinstance(rows, Tensor) and rows.shape[-1] in (PRAXIS_ACTION_DIM, 2 * PRAXIS_ACTION_DIM)
 
 
 def _feature_arms(feature: PolicyFeature) -> int:
     """The arms a state or action feature describes: 2 for 14 or 16 values, else 1."""
     dim = int(feature.shape[-1]) if feature.shape else 0
     return 2 if dim in (2 * PRAXIS_ACTION_DIM, 2 * PRAXIS_POSE_DIM) else 1
-
-
-def _droid_rows_to_pose_tensor(rows: Tensor) -> Tensor:
-    """``(..., 7 * n)`` DROID rows of ``n`` arms as ``(..., 8 * n)`` pose8 rows (float32).
-
-    The single-arm rig clips the gripper to [0, 1]; the bimanual rig keeps it (`droid7_to_pose8`).
-    """
-    n = _arms(rows, PRAXIS_ACTION_DIM)
-    if n == 0:
-        raise ValueError(f"expected rows of 7 or 14 values, got {tuple(rows.shape)}")
-    arms = [_droid7_to_pose8_tensor(rows[..., 7 * i : 7 * (i + 1)], clip_grip=n == 1) for i in range(n)]
-    return torch.cat(arms, dim=-1)
-
-
-def _droid7_to_pose8_tensor(rows: Tensor, clip_grip: bool = True) -> Tensor:
-    """``(..., 7)`` DROID rows to ``(..., 8)`` pose8 rows, float32 on the same device."""
-    values = rows.detach().float().cpu().numpy().reshape(-1, PRAXIS_ACTION_DIM)
-    pose8 = droid7_to_pose8(values, clip_grip=clip_grip).reshape(*rows.shape[:-1], PRAXIS_POSE_DIM)
-    return torch.from_numpy(pose8).to(rows.device)
 
 
 # ---------------------------------------------------------------------------
@@ -373,14 +307,19 @@ class PraxisPoseProcessorStep(ProcessorStep):
         observation = out.get(TransitionKey.OBSERVATION)
         if isinstance(observation, dict):
             state = observation.get(self.state_key)
-            if isinstance(state, Tensor) and _arms(state, PRAXIS_ACTION_DIM):
+            if _is_droid(state):
                 observation = dict(observation)
-                observation[self.state_key] = _droid_rows_to_pose_tensor(state)
+                observation[self.state_key] = self._pose8(state)
                 out[TransitionKey.OBSERVATION] = observation
         action = out.get(TransitionKey.ACTION)
-        if isinstance(action, Tensor) and _arms(action, PRAXIS_ACTION_DIM):
-            out[TransitionKey.ACTION] = _droid_rows_to_pose_tensor(action)
+        if _is_droid(action):
+            out[TransitionKey.ACTION] = self._pose8(action)
         return out
+
+    @staticmethod
+    def _pose8(rows: Tensor) -> Tensor:
+        # On the CPU, since some devices have no float64.
+        return droid7_to_pose8(rows.detach().float().cpu()).to(rows.device)
 
     def get_config(self) -> dict[str, Any]:
         return {"state_key": self.state_key, "action_key": self.action_key}
@@ -490,7 +429,7 @@ class PraxisCommandProcessorStep(PolicyActionProcessorStep):
 
     The policy emits the praxis wire pose ``[x, y, z, rotation (9, row-major)]`` and the gripper
     (``PRAXIS_COMMAND_DIM`` values) on the CPU; the Euler angles come from the rotation matrix with
-    the operations of ``scipy.spatial.transform`` (`pose12_grip_to_droid7`). The result stays on
+    the operations of ``scipy.spatial.transform`` (`command_to_droid7`). The result stays on
     the CPU, where the commands go next.
     """
 
@@ -502,19 +441,7 @@ class PraxisCommandProcessorStep(PolicyActionProcessorStep):
             raise ValueError(
                 f"a praxis command of {self.n_arms} arm(s) has {width} values, got {tuple(action.shape)}"
             )
-        rows = action.detach().float().cpu().numpy().reshape(-1, width)
-        out = np.stack(
-            [
-                np.concatenate(
-                    [
-                        pose12_grip_to_droid7(row[13 * i : 13 * i + 12], float(row[13 * i + 12]))
-                        for i in range(self.n_arms)
-                    ]
-                )
-                for row in rows
-            ]
-        ).astype(np.float32)
-        return torch.from_numpy(out.reshape(*action.shape[:-1], PRAXIS_ACTION_DIM * self.n_arms))
+        return command_to_droid7(action.detach().float().cpu())
 
     def get_config(self) -> dict[str, Any]:
         return {"n_arms": self.n_arms}

@@ -1,6 +1,7 @@
 # Vendored from runwayml/praxis-1-oss at commit 8dad1a4, original path praxis/robot_io.py.
 # Import paths are rewritten to the LeRobot package; the class PraxisPolicy of praxis.model
-# is renamed PraxisModel here. Keep this file in sync with the upstream file.
+# is renamed PraxisModel here; its pose functions are tensor operations in poses.py. Keep this file in
+# sync with the upstream file.
 """Robot input and output helpers of the single-arm rig. No neural networks.
 
 The rig glue lives in :mod:`praxis.single_arm`. This module holds the parts
@@ -9,8 +10,6 @@ that do not depend on the rig layout:
 * The chunk grid: 15 Hz rows, 24 rows per chunk, 4 raw frames per video
   latent. Chunk 0 of a context window owns the anchor latent and spans 21 raw
   frames. Every later chunk spans 24.
-* Rotations and poses: wxyz quaternions, rot6d (the first two columns of the
-  rotation matrix) and the 10-D row ``[xyz3, rot6d6, grip1]``.
 * The normalization: q99 on the xyz and grip dims (clipped to [-1, 1]),
   mean/std on the proprio, and the inverse maps of the decode.
 * The aspect crop of the tile canvas, the observed context stream and the
@@ -65,98 +64,6 @@ def contiguous_chunk_geometry(action_chunk: int, n_chunks: int) -> list[tuple[in
         out.append((off, ln))
         off += ln
     return out
-
-
-# ---------------------------------------------------------------------------
-# Rotations and poses
-# ---------------------------------------------------------------------------
-
-
-def quat_wxyz_to_matrix(q: np.ndarray) -> np.ndarray:
-    """Convert ``(..., 4)`` wxyz quaternions to ``(..., 3, 3)`` matrices.
-
-    The quaternion is normalized with a 1e-8 guard. This is the convention of
-    the proprio and of the training targets.
-    """
-    q = q / (np.linalg.norm(q, axis=-1, keepdims=True) + 1e-8)
-    w, x, y, z = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
-    r = np.stack(
-        [
-            1 - 2 * (y * y + z * z),
-            2 * (x * y - w * z),
-            2 * (x * z + w * y),
-            2 * (x * y + w * z),
-            1 - 2 * (x * x + z * z),
-            2 * (y * z - w * x),
-            2 * (x * z - w * y),
-            2 * (y * z + w * x),
-            1 - 2 * (x * x + y * y),
-        ],
-        axis=-1,
-    )
-    return r.reshape(*q.shape[:-1], 3, 3)
-
-
-def unit_quat_wxyz_to_matrix(quat_wxyz: np.ndarray) -> np.ndarray:
-    """Convert one wxyz quaternion to a float64 3x3 matrix.
-
-    This is the convention of the command path. The quaternion is normalized
-    exactly (no guard) and the matrix uses the ``x2 - y2 - z2 + w2`` diagonal
-    form. The scalar operation order is fixed, so the result is bitwise
-    reproducible.
-    """
-    q = np.asarray(quat_wxyz, dtype=np.float64).reshape(4)
-    w, x, y, z = (float(v) for v in q)
-    norm = np.sqrt(x * x + y * y + z * z + w * w)
-    if norm == 0:
-        raise ValueError("Found zero norm quaternions in `quat`.")
-    x, y, z, w = x / norm, y / norm, z / norm, w / norm
-    x2, y2, z2, w2 = x * x, y * y, z * z, w * w
-    xy, zw, xz, yw, yz, xw = x * y, z * w, x * z, y * w, y * z, x * w
-    return np.array(
-        [
-            [x2 - y2 - z2 + w2, 2 * (xy - zw), 2 * (xz + yw)],
-            [2 * (xy + zw), -x2 + y2 - z2 + w2, 2 * (yz - xw)],
-            [2 * (xz - yw), 2 * (yz + xw), -x2 - y2 + z2 + w2],
-        ],
-        dtype=np.float64,
-    )
-
-
-def rot6d(r: np.ndarray) -> np.ndarray:
-    """Return the first two columns of ``(..., 3, 3)`` matrices as ``(..., 6)``."""
-    return np.concatenate([r[..., :, 0], r[..., :, 1]], axis=-1)
-
-
-def rot6d_to_matrix(r6: np.ndarray) -> np.ndarray:
-    """Convert one rot6d ``[c0(3), c1(3)]`` to a float64 3x3 matrix.
-
-    The two columns are made orthonormal with Gram-Schmidt. The third column
-    is their cross product.
-    """
-    a0: np.ndarray = r6[:3].astype(np.float64)
-    a1: np.ndarray = r6[3:6].astype(np.float64)
-    c0 = a0 / (np.linalg.norm(a0) + 1e-8)
-    a1 = a1 - np.dot(c0, a1) * c0
-    c1 = a1 / (np.linalg.norm(a1) + 1e-8)
-    c2 = np.cross(c0, c1)
-    return np.stack([c0, c1, c2], axis=1)
-
-
-def pose8_to_10d(pose8: np.ndarray, anchor8: np.ndarray | None = None) -> np.ndarray:
-    """Convert ``[xyz3, quat_wxyz4, grip1]`` to ``[xyz3, rot6d6, grip1]`` (float32).
-
-    With ``anchor8`` the position is relative to the anchor position and the
-    rotation is ``R @ R_anchor^T``. The gripper stays absolute.
-    """
-    xyz = pose8[..., :3]
-    r = quat_wxyz_to_matrix(pose8[..., 3:7])
-    grip = pose8[..., 7:8]
-    if anchor8 is not None:
-        xyz = xyz - anchor8[..., :3]
-        r_anchor = quat_wxyz_to_matrix(anchor8[..., 3:7])
-        r = np.einsum("...ij,...kj->...ik", r, r_anchor)
-    return np.concatenate([xyz, rot6d(r), grip], axis=-1).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------

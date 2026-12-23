@@ -37,10 +37,20 @@ from lerobot.policies.praxis.configuration_praxis import (
     PraxisConfig,
 )
 from lerobot.policies.praxis.modeling_praxis import OBS_SCENE_SEED, PraxisPolicy
-from lerobot.policies.praxis.praxis_core.checkpoint import save_checkpoint, verify_checksums
-from lerobot.policies.praxis.processor_praxis import droid7_to_pose8, pose8_to_droid7, pose12_grip_to_droid7
+from lerobot.policies.praxis.praxis_core.checkpoint import (
+    save_checkpoint,
+    verify_checksums,
+)
+from lerobot.policies.praxis.praxis_core.poses import (
+    command_to_droid7,
+    droid7_to_pose8,
+    euler_xyz_to_matrix,
+    matrix_to_euler_xyz,
+    pose8_to_10d,
+    pose8_to_model,
+    rel10_to_command,
+)
 from lerobot.utils.constants import ACTION, OBS_STATE
-from lerobot.utils.rotation import Rotation
 
 from .tiny_model import (
     FakeAutoencoder,
@@ -140,7 +150,7 @@ def _reference_obs(observations: list[dict]) -> dict:
             for o in rows
         ]
     )
-    pose8 = np.stack([droid7_to_pose8(o[OBS_STATE][0].numpy()) for o in rows])
+    pose8 = droid7_to_pose8(torch.cat([o[OBS_STATE] for o in rows])).numpy()
     return {
         "image.exterior": ext,
         "image.wrist": wrist,
@@ -203,16 +213,12 @@ def test_processors_are_identity(tmp_path: Path) -> None:
         pre(out)["observation.images.exterior"], out["observation.images.exterior"]
     )  # idempotent
     # state: the DROID pose becomes the praxis pose8
-    state7 = obs[OBS_STATE].numpy()
-    assert torch.equal(out[OBS_STATE], torch.from_numpy(droid7_to_pose8(state7)))
+    assert torch.equal(out[OBS_STATE], droid7_to_pose8(obs[OBS_STATE]))
     assert out[OBS_STATE].shape == (1, PRAXIS_POSE_DIM)
     # command: the wire pose and the gripper become the DROID 7 values
-    rot = Rotation.euler_xyz_to_matrix(np.array([[3.0, 0.1, 0.2]]))[0]
-    command = torch.from_numpy(np.concatenate([[0.5, 0.0, 0.4], rot.reshape(-1), [0.25]]).astype(np.float32))[
-        None
-    ]
-    want = pose12_grip_to_droid7(command[0, :12].numpy(), 0.25)
-    np.testing.assert_array_equal(post(command)[0].numpy(), want)
+    row = torch.tensor([[0.5, 0.0, 0.4, 3.0, 0.1, 0.2, 0.25]])
+    command = torch.cat([row[:, :3], euler_xyz_to_matrix(row[:, 3:6]).flatten(1).float(), row[:, 6:]], dim=-1)
+    torch.testing.assert_close(post(command), row, rtol=0, atol=1e-6)
     pre.save_pretrained(tmp_path)
     post.save_pretrained(tmp_path)
     assert (tmp_path / "policy_preprocessor.json").is_file()
@@ -257,25 +263,45 @@ def test_euler_round_trip() -> None:
         ],
         axis=1,
     )
-    back = Rotation.matrix_to_euler_xyz(Rotation.euler_xyz_to_matrix(rpy))
+    back = matrix_to_euler_xyz(euler_xyz_to_matrix(torch.from_numpy(rpy)))
     np.testing.assert_allclose(back, rpy, atol=1e-9)
+    # At a right angle of pitch other angles give the same matrix.
+    angles = torch.tensor([[0.3, np.pi / 2, -1.2], [2.0, -np.pi / 2, 0.4]], dtype=torch.float64)
+    right = euler_xyz_to_matrix(angles)
+    torch.testing.assert_close(euler_xyz_to_matrix(matrix_to_euler_xyz(right)), right)
 
 
 def test_pose_round_trips() -> None:
-    rows = np.array(
-        [[0.5, -0.1, 0.3, 3.0, 0.2, -0.4, 0.7], [0.4, 0.2, 0.5, -2.9, -0.3, 1.2, 1.3]], dtype=np.float32
-    )
+    """The rows of an arm relative to an anchor pose give back the DROID rows."""
+    rows = torch.tensor([[0.5, -0.1, 0.3, 3.0, 0.2, -0.4, 0.7], [0.4, 0.2, 0.5, -2.9, -0.3, 1.2, 1.3]])
     pose8 = droid7_to_pose8(rows)
-    assert pose8.shape == (2, 8) and pose8.dtype == np.float32
-    assert np.allclose(np.linalg.norm(pose8[:, 3:7], axis=1), 1.0, atol=1e-6)
+    assert pose8.shape == (2, 8) and pose8.dtype == torch.float32
     assert pose8[1, 7] == 1.0  # the gripper is clipped to [0, 1]
-    back = pose8_to_droid7(pose8)
-    np.testing.assert_allclose(back[:, :6], rows[:, :6], atol=1e-5)
-    rot = Rotation.euler_xyz_to_matrix(rows[:1, 3:6])[0]
-    pose12 = np.concatenate([rows[0, :3], rot.reshape(-1)]).astype(np.float32)
-    row = pose12_grip_to_droid7(pose12, 0.25)
-    np.testing.assert_allclose(row[:6], rows[0, :6], atol=1e-5)
-    assert row[6] == np.float32(0.25)
+    anchor = droid7_to_pose8(torch.tensor([0.3, 0.1, 0.4, -3.0, 0.1, 0.9, 0.0]))
+    back = command_to_droid7(rel10_to_command(pose8_to_10d(pose8, anchor), anchor))
+    torch.testing.assert_close(back[:, :6], rows[:, :6], rtol=0, atol=1e-5)
+    assert torch.equal(back[:, 6], pose8[:, 7])
+
+
+def test_poses_keep_the_bits_of_the_training_data() -> None:
+    """scipy converted the poses of the praxis training data, and each row relative to an anchor was one product."""
+    rotation = pytest.importorskip("scipy.spatial.transform").Rotation
+    rng = np.random.default_rng(0)
+    rows = np.concatenate([rng.uniform(-np.pi, np.pi, (256, 6)), rng.uniform(0, 1, (256, 1))], axis=1)
+    rows[:2, 4] = [0.0, 1e-9]
+
+    def quat_wxyz(matrices: np.ndarray) -> np.ndarray:
+        return rotation.from_matrix(matrices).as_quat(canonical=False)[:, [3, 0, 1, 2]].astype(np.float32)
+
+    pose8 = droid7_to_pose8(torch.from_numpy(rows)).numpy()
+    np.testing.assert_array_equal(
+        pose8[:, 3:7], quat_wxyz(rotation.from_euler("xyz", rows[:, 3:6]).as_matrix())
+    )
+    model = pose8_to_model(torch.from_numpy(pose8))
+    unit = rotation.from_quat(pose8[:, [4, 5, 6, 3]].astype(np.float64)).as_matrix()
+    np.testing.assert_array_equal(model[:, 3:7], quat_wxyz(unit))
+    alone = torch.stack([pose8_to_10d(row, anchor8=model[0]) for row in model])
+    assert torch.equal(pose8_to_10d(model, anchor8=model[0]), alone)
 
 
 # ---------------------------------------------------------------------------
@@ -319,10 +345,10 @@ def test_select_action_matches_the_praxis_session_bitwise(antialias: bool) -> No
     res1 = reference.step(_reference_obs(observations[:22]))
     assert len(res0.commands) == 21 and len(res1.commands) == 24
     assert res1.depth == 1
-    expected = [pose12_grip_to_droid7(c["robot_command"]["pose"], c["target_grip"]) for c in res0.commands]
-    expected.append(
-        pose12_grip_to_droid7(res1.commands[0]["robot_command"]["pose"], res1.commands[0]["target_grip"])
-    )
+    commands = [
+        np.append(c["robot_command"]["pose"], c["target_grip"]) for c in [*res0.commands, res1.commands[0]]
+    ]
+    expected = command_to_droid7(torch.from_numpy(np.stack(commands).astype(np.float32)))
     for step, (got, want) in enumerate(zip(actions, expected, strict=True)):
         assert got.shape == (PRAXIS_ACTION_DIM,)
         np.testing.assert_array_equal(got.numpy(), want, err_msg=f"step {step}")

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -32,9 +33,9 @@ from lerobot.policies.praxis.configuration_praxis import (
     PRAXIS_ACTION_DIM,
     PRAXIS_COMMAND_DIM,
 )
-from lerobot.policies.praxis.praxis_core import bimanual, single_arm
+from lerobot.policies.praxis.praxis_core import bimanual
 from lerobot.policies.praxis.praxis_core.checkpoint import validate_config
-from lerobot.policies.praxis.processor_praxis import droid7_to_pose8, pose12_grip_to_droid7
+from lerobot.policies.praxis.praxis_core.poses import command_to_droid7, droid7_to_pose8, rel10_to_command
 from lerobot.utils.constants import ACTION, OBS_STATE
 
 from .test_praxis import _ReferencePipeline
@@ -60,25 +61,23 @@ def _reference_obs(observations: list[dict]) -> dict:
         obs[bimanual.VIEW_KEY_CANDIDATES[view][0]] = np.stack(
             [(o[key][0] * 255).round().to(torch.uint8).permute(1, 2, 0).numpy() for o in rows]
         )
-    state = np.stack([o[OBS_STATE][0].numpy() for o in rows])
+    state = torch.cat([o[OBS_STATE] for o in rows])
     for i, side in enumerate(bimanual.SIDES):
-        pose8 = droid7_to_pose8(state[:, 7 * i : 7 * i + 7])
+        pose8 = droid7_to_pose8(state[:, 7 * i : 7 * i + 7]).numpy()
         obs[bimanual.pose_keys(side)[0]] = pose8[:, :7]
         obs[bimanual.grip_keys(side)[0]] = pose8[:, 7]
     obs["task"] = rows[-1]["task"][0]
     return obs
 
 
-def _commands_to_droid14(commands: list[dict]) -> list[np.ndarray]:
-    return [
+def _commands_to_droid14(commands: list[dict]) -> torch.Tensor:
+    rows = [
         np.concatenate(
-            [
-                pose12_grip_to_droid7(c[f"robot_command.{s}"]["pose"], c[f"target_grip.{s}"])
-                for s in bimanual.SIDES
-            ]
+            [np.append(c[f"robot_command.{s}"]["pose"], c[f"target_grip.{s}"]) for s in bimanual.SIDES]
         )
         for c in commands
     ]
+    return command_to_droid7(torch.from_numpy(np.stack(rows).astype(np.float32)))
 
 
 def test_bimanual_config_dims_and_features() -> None:
@@ -117,11 +116,8 @@ def test_tile_step_follows_the_yam_fit_rule() -> None:
         assert got.shape == (3, *TILE)
         assert torch.equal(got, want), key
     # a 14-value state becomes the 16-value pose rows, each arm through the DROID conversion
-    state = tiles[OBS_STATE][0].numpy()
-    want = np.concatenate(
-        [droid7_to_pose8(obs[OBS_STATE][0].numpy()[:7]), droid7_to_pose8(obs[OBS_STATE][0].numpy()[7:])]
-    )
-    np.testing.assert_array_equal(state, want)
+    left, right = obs[OBS_STATE][0].split(7)
+    assert torch.equal(tiles[OBS_STATE][0], torch.cat([droid7_to_pose8(left), droid7_to_pose8(right)]))
 
 
 def test_select_action_matches_the_praxis_bimanual_session_bitwise() -> None:
@@ -151,7 +147,7 @@ def test_select_action_matches_the_praxis_bimanual_session_bitwise() -> None:
     res0 = reference.step(_reference_obs(observations[:1]))
     res1 = reference.step(_reference_obs(observations[:22]))
     assert len(res0.commands) == 21 and len(res1.commands) == 24 and res1.depth == 1
-    expected = _commands_to_droid14(res0.commands) + _commands_to_droid14(res1.commands[:1])
+    expected = _commands_to_droid14([*res0.commands, res1.commands[0]])
     for step, (got, want) in enumerate(zip(actions, expected, strict=True)):
         assert got.shape == (2 * PRAXIS_ACTION_DIM,)
         np.testing.assert_array_equal(got.numpy(), want, err_msg=f"step {step}")
@@ -177,8 +173,7 @@ def test_bimanual_proprio_keeps_the_raw_gripper() -> None:
         and float(state[7]) == pytest.approx(1.03)
         and float(state[15]) == pytest.approx(-0.02)
     )
-    single = droid7_to_pose8(np.array([0.5, 0.0, 0.4, 3.0, 0.1, 0.2, 1.03], dtype=np.float32))
-    assert float(single[7]) == 1.0
+    assert droid7_to_pose8(torch.tensor([0.5, 0.0, 0.4, 3.0, 0.1, 0.2, 1.03]))[7] == 1.0
 
 
 def test_bimanual_out_of_range_grippers_match_the_praxis_session_bitwise() -> None:
@@ -215,14 +210,9 @@ def test_bimanual_raw_frames_match_the_pipeline_path() -> None:
     policy.reset()
     raw = []
     for s in range(3):
-        cmd = policy.select_action(fake_bimanual_observation(s))[0].numpy()
-        raw.append(
-            np.concatenate(
-                [pose12_grip_to_droid7(cmd[13 * i : 13 * i + 12], float(cmd[13 * i + 12])) for i in range(2)]
-            )
-        )
+        raw.append(command_to_droid7(policy.select_action(fake_bimanual_observation(s))[0]))
     for a, b in zip(through_pipeline, raw, strict=True):
-        np.testing.assert_array_equal(a.numpy(), b)
+        assert torch.equal(a, b)
 
 
 def test_bimanual_chunk_api_and_prediction_split() -> None:
@@ -238,26 +228,18 @@ def test_bimanual_chunk_api_and_prediction_split() -> None:
     assert all(f.shape == (1, 3, *TILE) for f in frames.values())
 
 
-def test_rel20_to_pose12_composes_each_arm_with_its_own_anchor() -> None:
-    """Each arm's rows are the single-arm composition against that arm's pose, bit for bit."""
-    rng = np.random.default_rng(5)
-    rel = (0.1 * rng.standard_normal((24, 20))).astype(np.float32)
-    rel[:, [9, 19]] = rng.uniform(0.0, 1.0, (24, 2)).astype(np.float32)
-    quats = rng.standard_normal((2, 4))
-    quats /= np.linalg.norm(quats, axis=1, keepdims=True)
-    pose16 = np.concatenate([[0.4, 0.2, 0.3], quats[0], [0.1], [0.4, -0.2, 0.3], quats[1], [0.9]])
-    arms = bimanual.rel20_to_pose12(rel, pose16.astype(np.float32))
+def test_the_session_composes_each_arm_with_its_own_pose() -> None:
+    policy = make_tiny_bimanual_policy(seed=5)
+    session = bimanual.BimanualServeSession(encode=None, stats=policy.stats, device="cpu")
+    state = droid7_to_pose8(fake_bimanual_observation(5)[OBS_STATE][0])
+    inputs = SimpleNamespace(depth=1, pose_now=state.numpy())
+    actions = torch.randn(1, 6, 80, generator=torch.Generator().manual_seed(5))
+    _, relative = session.decode_actions(inputs, actions)
+    arms = session.finish(inputs, actions)
     assert len(arms) == len(bimanual.SIDES)
-    for i, (poses, grips) in enumerate(arms):
-        assert poses.shape == (24, 12) and grips.shape == (24,)
-        assert poses.dtype == grips.dtype == np.float32
-        want_poses, want_grips = single_arm.rel10_to_pose12(
-            rel[:, 10 * i : 10 * i + 10], pose16[8 * i : 8 * i + 8].astype(np.float32)
-        )
-        np.testing.assert_array_equal(poses, want_poses)
-        np.testing.assert_array_equal(grips, want_grips)
-    with pytest.raises(ValueError, match="rel actions"):
-        bimanual.rel20_to_pose12(rel[:, :10], pose16)
+    for (poses, grips), rel, pose8 in zip(arms, np.split(relative, 2, axis=1), state.split(8), strict=True):
+        want = rel10_to_command(torch.from_numpy(rel), pose8).numpy()
+        np.testing.assert_array_equal(np.column_stack([poses, grips]), want)
 
 
 def test_bimanual_training_is_refused_with_a_message() -> None:

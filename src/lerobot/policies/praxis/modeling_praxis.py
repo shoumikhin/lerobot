@@ -71,12 +71,12 @@ from .praxis_core.backbone import _TeacherForcingMaskCache
 from .praxis_core.bimanual import BimanualChunkInputs, BimanualServeSession
 from .praxis_core.checkpoint import model_variant, validate_config
 from .praxis_core.model import PraxisModel, SamplerSettings, TrunkPlan
+from .praxis_core.poses import droid7_to_pose8, pose8_to_10d
 from .praxis_core.robot_io import (
     ASPECT_TOL,
     FPS,
     NormStats,
     contiguous_chunk_geometry,
-    pose8_to_10d,
     text_encoder_prompt,
 )
 from .praxis_core.single_arm import (
@@ -88,12 +88,11 @@ from .praxis_core.single_arm import (
     tile_clip,
 )
 from .praxis_core.so101 import GripRange, So101ChunkInputs, So101ServeSession
-from .praxis_core.train.data import TrainingWindow, droid_pose8
+from .praxis_core.train.data import TrainingWindow
 from .praxis_core.train.moe import update_expert_biases
 from .praxis_core.train.objective import FinetuneModel, encode_window
 from .praxis_core.train.optim import derive_seed
 from .praxis_core.vae import Autoencoder, StreamEncode
-from .processor_praxis import droid7_to_pose8
 
 logger = logging.getLogger(__name__)
 
@@ -265,14 +264,10 @@ def _state_rows(batch: dict[str, Any], index: int, n_frames: int, n_arms: int = 
                 "a frame stack needs the state of every frame"
             )
         rows = rows[-1:]
-    values = rows.detach().float().cpu().numpy()
+    values = rows.detach().float().cpu()
     if values.shape[-1] == droid:
-        values = np.concatenate(
-            # the bimanual rig keeps the raw gripper value (`droid7_to_pose8`)
-            [droid7_to_pose8(values[:, 7 * i : 7 * i + 7], clip_grip=n_arms == 1) for i in range(n_arms)],
-            axis=1,
-        )
-    return values.astype(np.float32)
+        values = droid7_to_pose8(values)
+    return values.numpy().astype(np.float32)
 
 
 def _joint_rows(batch: dict[str, Any], index: int, n_frames: int) -> np.ndarray:
@@ -384,12 +379,10 @@ class _FrozenParts:
         self.text_encoder: Any | None = None
 
 
-def _pose8_rows(rows: Tensor) -> np.ndarray:
+def _pose8_rows(rows: Tensor) -> Tensor:
     """``(T, 7)`` DROID rows or ``(T, 8)`` pose8 rows (from the pose processor step) as ``(T, 8)`` float32."""
-    values = rows.detach().float().cpu().numpy()
-    if values.shape[-1] == PRAXIS_POSE_DIM:
-        return values.astype(np.float32)
-    return droid_pose8(values[:, :6], values[:, 6])
+    values = rows.detach().float().cpu()
+    return values if values.shape[-1] == PRAXIS_POSE_DIM else droid7_to_pose8(values)
 
 
 def _frames_uint8_thwc(frames: Tensor) -> np.ndarray:
@@ -1067,16 +1060,15 @@ class PraxisPolicy(PreTrainedPolicy):
             )
             observed = _pose8_rows(state[b])
             commanded = _pose8_rows(action[b])
-            actions_rel = np.concatenate(
-                [pose8_to_10d(commanded[off : off + ln], anchor8=observed[off]) for off, ln in geometry],
-                axis=0,
+            actions_rel = torch.cat(
+                [pose8_to_10d(commanded[off : off + ln], anchor8=observed[off]) for off, ln in geometry]
             )
             windows.append(
                 TrainingWindow(
                     frames=clip[0].permute(1, 0, 2, 3).to(torch.uint8).contiguous(),
                     prompt=str(tasks[b]),
-                    actions_rel=actions_rel,
-                    proprio_abs=pose8_to_10d(observed[starts]),
+                    actions_rel=actions_rel.numpy(),
+                    proprio_abs=pose8_to_10d(observed[starts]).numpy(),
                     meta={"batch_index": b},
                 )
             )

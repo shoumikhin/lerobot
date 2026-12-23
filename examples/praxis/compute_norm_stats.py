@@ -40,9 +40,11 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
+import torch
 
-from lerobot.policies.praxis.praxis_core.robot_io import FPS, contiguous_chunk_geometry, pose8_to_10d
-from lerobot.policies.praxis.praxis_core.train.data import draw_anchor, droid_pose8, window_fits
+from lerobot.policies.praxis.praxis_core.poses import droid7_to_pose8, pose8_to_10d
+from lerobot.policies.praxis.praxis_core.robot_io import FPS, contiguous_chunk_geometry
+from lerobot.policies.praxis.praxis_core.train.data import draw_anchor, window_fits
 from lerobot.policies.praxis.praxis_core.train.norm_stats import norm_stats
 
 logger = logging.getLogger(__name__)
@@ -58,17 +60,13 @@ def window_rows(observed7: np.ndarray, commanded7: np.ndarray, anchor: int) -> t
     those of a training window: the commanded pose of each frame relative to the observed pose at
     the start of its chunk, and the observed pose at each chunk start.
     """
-    obs = droid_pose8(
-        observed7[anchor : anchor + WINDOW_FRAMES, :6], observed7[anchor : anchor + WINDOW_FRAMES, 6]
+    obs, cmd = (
+        droid7_to_pose8(torch.from_numpy(rows[anchor : anchor + WINDOW_FRAMES]))
+        for rows in (observed7, commanded7)
     )
-    cmd = droid_pose8(
-        commanded7[anchor : anchor + WINDOW_FRAMES, :6], commanded7[anchor : anchor + WINDOW_FRAMES, 6]
-    )
-    actions = np.concatenate(
-        [pose8_to_10d(cmd[off : off + ln], anchor8=obs[off]) for off, ln in WINDOW_GEOMETRY]
-    )
+    actions = torch.cat([pose8_to_10d(cmd[off : off + ln], anchor8=obs[off]) for off, ln in WINDOW_GEOMETRY])
     proprio = pose8_to_10d(obs[[off for off, _ in WINDOW_GEOMETRY]])
-    return actions, proprio
+    return actions.numpy(), proprio.numpy()
 
 
 def sample_window_stats(

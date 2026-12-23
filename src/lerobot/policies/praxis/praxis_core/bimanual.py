@@ -48,7 +48,7 @@ gives 21 rows. Every later chunk gives 24 rows.
 LeRobot reductions of the upstream module: a view given as a ``(T, 3, tile_h, tile_w)``
 uint8 tensor is a tile prepared by the LeRobot preprocessor and passes through
 ``canvas_clip`` as is (the canvas rule ran already, on the CPU); the poses and grippers
-of each arm are arrays (``rel20_to_pose12``) instead of the command dicts of upstream's
+of each arm are arrays (``poses.rel10_to_command``) instead of the command dicts of upstream's
 ``rel20_to_wire`` (LeRobot's command processor step makes the robot commands); the boot
 warm-up helper is not needed.
 """
@@ -61,6 +61,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
+from .poses import pose8_to_10d, rel10_to_command
 from .robot_io import (
     ACTION_CHUNK,
     ASPECT_TOL,
@@ -72,11 +73,8 @@ from .robot_io import (
     clip_grip,
     denormalize_rows,
     latent_frames,
-    pose8_to_10d,
     proprio_normalize,
-    rot6d_to_matrix,
     text_encoder_prompt,
-    unit_quat_wxyz_to_matrix,
 )
 
 # ---------------------------------------------------------------------------
@@ -400,18 +398,6 @@ def canvas_clip(
 # ---------------------------------------------------------------------------
 
 
-def pose16_to_20d(pose16: np.ndarray, anchor16: np.ndarray | None = None) -> np.ndarray:
-    """Convert pose16 rows ``(..., 16)`` to 20-D rows, one arm at a time.
-
-    With ``anchor16`` each arm is relative to its own anchor pose.
-    """
-    arms = []
-    for lo in (0, 8):
-        anchor = None if anchor16 is None else anchor16[..., lo : lo + 8]
-        arms.append(pose8_to_10d(pose16[..., lo : lo + 8], anchor))
-    return np.concatenate(arms, axis=-1).astype(np.float32)
-
-
 def proprio_tensors(
     poses: np.ndarray, stats: NormStats, device: torch.device | str
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -421,7 +407,8 @@ def proprio_tensors(
     function returns the current proprio ``(1, 1, 20)`` and the proprio of
     all rows ``(1, K, 20)``.
     """
-    p = proprio_normalize(pose16_to_20d(poses), stats.proprio_mean, stats.proprio_std)
+    rows = pose8_to_10d(torch.from_numpy(poses).unflatten(-1, (2, 8))).flatten(-2).numpy()
+    p = proprio_normalize(rows, stats.proprio_mean, stats.proprio_std)
     p = np.asarray(p).reshape(-1, p.shape[-1])
     every = torch.from_numpy(np.ascontiguousarray(p)).reshape(1, p.shape[0], -1)
     every = every.to(device, torch.float32)
@@ -429,38 +416,8 @@ def proprio_tensors(
 
 
 # ---------------------------------------------------------------------------
-# Action tokens -> rows -> poses
+# Action tokens -> rows
 # ---------------------------------------------------------------------------
-
-
-def rel20_to_pose12(rel: np.ndarray, pose16_now: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Compose denormalized ``(T, 20)`` relative actions with the anchor pose of each arm.
-
-    For each arm block ``[xyz3, rot6d6, grip1]`` (offset 0 left, 10 right):
-    ``xyz_abs = xyz_rel + anchor_xyz`` in float64 and ``R_abs = R_rel @ R_anchor``,
-    against that arm's current pose in ``pose16_now``. Returns one
-    ``(poses (T, 12), grips (T,))`` pair per arm (left, then right), float32: the poses
-    ``[xyz3, R_flat9]`` with a row-major rotation and the absolute grippers. The
-    arithmetic is that of upstream's ``rel20_to_wire``, so the bits are those of its
-    command dicts.
-    """
-    rel = np.asarray(rel, dtype=np.float32)
-    if rel.ndim != 2 or rel.shape[1] < ACTION_DIM:
-        raise ValueError(f"rel actions must be (T, >={ACTION_DIM}), got {rel.shape}")
-    pose16_now = np.asarray(pose16_now)
-    out: list[tuple[np.ndarray, np.ndarray]] = []
-    for i in range(len(SIDES)):
-        a8 = pose16_now[8 * i : 8 * i + 8]
-        anchor_xyz: np.ndarray = a8[:3].astype(np.float64)
-        r_anchor = unit_quat_wxyz_to_matrix(a8[3:7])
-        lo = ARM_DIM * i
-        poses = np.empty((rel.shape[0], 12), dtype=np.float32)
-        for t, r in enumerate(rel):
-            xyz_abs = r[lo : lo + 3].astype(np.float64) + anchor_xyz
-            r_abs = rot6d_to_matrix(r[lo + 3 : lo + 9]) @ r_anchor
-            poses[t] = np.concatenate([xyz_abs, r_abs.reshape(-1)]).astype(np.float32)
-        out.append((poses, rel[:, lo + 9].astype(np.float32)))
-    return out
 
 
 def decode_actions(
@@ -664,8 +621,11 @@ class BimanualServeSession:
         ``rel20_to_wire``; LeRobot's command processor step makes the robot commands.)
         """
         _rows, rel = self.decode_actions(inputs, pred_action)
-        arms = rel20_to_pose12(rel, inputs.pose_now)
+        arms = torch.from_numpy(rel).unflatten(-1, (-1, ARM_DIM)).unbind(1)
+        poses = torch.from_numpy(inputs.pose_now).unflatten(0, (-1, 8))
+        rows = [
+            rel10_to_command(arm, pose8).numpy()[: self.exec_horizon]
+            for arm, pose8 in zip(arms, poses, strict=True)
+        ]
         self.chunk_index += 1
-        if self.exec_horizon is None:
-            return arms
-        return [(poses[: self.exec_horizon], grips[: self.exec_horizon]) for poses, grips in arms]
+        return [(arm[:, :12], arm[:, 12]) for arm in rows]

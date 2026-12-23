@@ -2,8 +2,8 @@
 # original path praxis/single_arm.py, reduced to what the LeRobot policy uses: the flange-frame
 # client (no client frame table, forward-kinematics check or control modes; the frame conversion
 # stays as the identity with its operations, for bit equality), poses and grippers as arrays
-# instead of command dicts, and frame stacks given as prepared uint8 tile tensors. The quaternion
-# conversions live in `lerobot.utils.rotation`. Keep the kept functions in sync with upstream.
+# instead of command dicts, and frame stacks given as prepared uint8 tile tensors. The pose
+# functions are tensor operations in poses.py. Keep the kept functions in sync with upstream.
 """Robot input and output glue for the single-arm rig. No neural networks.
 
 Observation contract (the policy builds it from its frame history):
@@ -50,8 +50,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from lerobot.utils.rotation import Rotation
-
+from .poses import pose8_to_10d, pose8_to_model, rel10_to_command
 from .robot_io import (
     ACTION_CHUNK,
     ASPECT_TOL,
@@ -64,11 +63,8 @@ from .robot_io import (
     clip_grip,
     denormalize_rows,
     latent_frames,
-    pose8_to_10d,
     proprio_normalize,
-    rot6d_to_matrix,
     text_encoder_prompt,
-    unit_quat_wxyz_to_matrix,
 )
 
 # ---------------------------------------------------------------------------
@@ -87,9 +83,6 @@ TILE_SIZE: tuple[int, int] = (256, 416)
 NATIVE_VIEW: tuple[int, int] = (720, 1280)
 # Frames per resize call of the tile canvas (bounds the float32 memory).
 TILE_CHUNK_FRAMES = 32
-
-# The turn of the model frame (the flange frame): none.
-NO_TURN = np.eye(3)
 
 # Dims of a 10-D row that use the q99 normalization (xyz and grip).
 Q99_DIMS = np.array([0, 1, 2, 9])
@@ -399,38 +392,14 @@ def executed_clip(
 
 
 # ---------------------------------------------------------------------------
-# Pose frame
-# ---------------------------------------------------------------------------
-
-
-def pose8_to_model(pose8: np.ndarray) -> np.ndarray:
-    """Normalize client pose8 rows ``(..., 8)`` as the praxis session does for the flange frame.
-
-    LeRobot clients report the Franka flange itself (the DROID convention): no tool offset, no
-    turn, no base offset. The praxis session still routes the quaternion through the rotation
-    matrix (:meth:`Rotation.quat_xyzw_to_matrix`, then :meth:`Rotation.matrix_to_quat_xyzw` with the sign of
-    scipy's largest-component branch) and clips the gripper to [0, 1]. The LeRobot port keeps
-    these operations with the zero offsets, so its poses have the bits of the praxis session.
-    The result is float32.
-    """
-    out = np.array(pose8, dtype=np.float64, copy=True)
-    rot = Rotation.quat_xyzw_to_matrix(out[..., [4, 5, 6, 3]])
-    base: np.ndarray = np.zeros(3, dtype=np.float64)
-    out[..., :3] = out[..., :3] - base - 0.0 * rot[..., :, 2]
-    turn = NO_TURN.T @ NO_TURN
-    out[..., 3:7] = Rotation.matrix_to_quat_xyzw(rot @ turn)[..., [3, 0, 1, 2]]
-    out[..., 7] = np.clip(out[..., 7], 0.0, 1.0)
-    return out.astype(np.float32)
-
-
-# ---------------------------------------------------------------------------
 # Proprio
 # ---------------------------------------------------------------------------
 
 
 def proprio_rows(pose8: np.ndarray, stats: NormStats) -> np.ndarray:
     """Return the normalized absolute 10-D proprio of pose8 rows (float32)."""
-    return proprio_normalize(pose8_to_10d(pose8), stats.proprio_mean, stats.proprio_std)
+    rows = pose8_to_10d(torch.from_numpy(pose8)).numpy()
+    return proprio_normalize(rows, stats.proprio_mean, stats.proprio_std)
 
 
 def proprio_tensors(
@@ -450,33 +419,8 @@ def proprio_tensors(
 
 
 # ---------------------------------------------------------------------------
-# Action tokens -> rows -> poses
+# Action tokens -> rows
 # ---------------------------------------------------------------------------
-
-
-def rel10_to_pose12(rel: np.ndarray, pose8_now: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Compose denormalized ``(T, 10)`` relative actions with the anchor pose.
-
-    ``xyz_abs = xyz_rel + anchor_xyz`` in float64 and ``R_abs = R_rel @ R_anchor``. The anchor is
-    the current pose ``pose8_now`` in the flange frame of the model. Returns the poses
-    ``(T, 12)`` float32 as ``[xyz3, R_flat9]`` with a row-major rotation, and the absolute
-    grippers ``(T,)`` float32. The frame conversion of the praxis session is the identity for the
-    flange frame; its operations stay, with zero offsets, so the bits are those of the session.
-    """
-    rel = np.asarray(rel, dtype=np.float32)
-    if rel.ndim != 2 or rel.shape[1] < ACTION_DIM:
-        raise ValueError(f"rel actions must be (T, >={ACTION_DIM}), got {rel.shape}")
-    anchor = np.asarray(pose8_now)
-    anchor_xyz = anchor[:3].astype(np.float64)
-    r_anchor = unit_quat_wxyz_to_matrix(anchor[3:7])
-    poses = np.empty((rel.shape[0], 12), dtype=np.float32)
-    for t, r in enumerate(rel):
-        xyz_abs = r[:3].astype(np.float64) + anchor_xyz
-        r_abs = rot6d_to_matrix(r[3:9]) @ r_anchor
-        xyz_abs = xyz_abs + 0.0 * r_abs[:, 2] + np.zeros(3)
-        r_abs = r_abs @ NO_TURN.T @ NO_TURN
-        poses[t] = np.concatenate([xyz_abs, r_abs.reshape(-1)]).astype(np.float32)
-    return poses, rel[:, 9].astype(np.float32)
 
 
 def decode_actions(
@@ -640,7 +584,7 @@ class SingleArmServeSession:
             new = str(override).strip()
             if new and new != self.prompt:
                 self.prompt = new
-        pose8 = pose8_to_model(extract_pose8(obs))
+        pose8 = pose8_to_model(torch.from_numpy(extract_pose8(obs))).numpy()
         cur_clip = current_clip(obs, self.device, self.tile_size, self.aspect_tol, self.antialias)
         if self.stateless:
             self.restart()
@@ -652,7 +596,7 @@ class SingleArmServeSession:
             else:
                 clip, rows = got
                 if rows is not None:
-                    rows = pose8_to_model(rows)
+                    rows = pose8_to_model(torch.from_numpy(rows)).numpy()
                 self.stream.append_executed(clip, rows)
         cur = encode(cur_clip)
         self._boundary_latents = [*self._boundary_latents, cur.detach()][-self._cap :]
@@ -699,12 +643,10 @@ class SingleArmServeSession:
         """Convert the sampled actions of this chunk to poses and grippers and advance.
 
         Returns the absolute poses ``(T, 12)`` float32 (``[xyz3, R_flat9]``, row-major) and the
-        grippers ``(T,)`` float32 (:func:`rel10_to_pose12`). With ``exec_horizon`` set, only the
+        grippers ``(T,)`` float32 (:func:`rel10_to_command`). With ``exec_horizon`` set, only the
         first ``exec_horizon`` rows come back.
         """
         _rows, rel = self.decode_actions(inputs, pred_action)
-        poses, grips = rel10_to_pose12(rel, inputs.pose8_now)
+        rows = rel10_to_command(torch.from_numpy(rel), torch.from_numpy(inputs.pose8_now)).numpy()
         self.chunk_index += 1
-        if self.exec_horizon is not None:
-            poses, grips = poses[: self.exec_horizon], grips[: self.exec_horizon]
-        return poses, grips
+        return rows[: self.exec_horizon, :12], rows[: self.exec_horizon, 12]

@@ -27,14 +27,10 @@ import torch
 from lerobot.optim.optimizers import PraxisAdamWConfig
 from lerobot.optim.schedulers import CosineDecayWithWarmupSchedulerConfig
 from lerobot.policies.praxis.praxis_core.layers import MoEFeedForward
-from lerobot.policies.praxis.praxis_core.robot_io import contiguous_chunk_geometry, pose8_to_10d
+from lerobot.policies.praxis.praxis_core.poses import droid7_to_pose8, pose8_to_10d
+from lerobot.policies.praxis.praxis_core.robot_io import contiguous_chunk_geometry
 from lerobot.policies.praxis.praxis_core.single_arm import tile_clip
-from lerobot.policies.praxis.praxis_core.train.data import (
-    TrainingWindow,
-    draw_anchor,
-    droid_pose8,
-    window_fits,
-)
+from lerobot.policies.praxis.praxis_core.train.data import TrainingWindow, draw_anchor, window_fits
 from lerobot.policies.praxis.praxis_core.train.objective import encode_window
 from lerobot.policies.praxis.praxis_core.train.optim import AdamW, derive_seed
 from lerobot.utils.constants import ACTION, OBS_STATE
@@ -96,10 +92,7 @@ def reference_window(policy, batch: dict, index: int) -> TrainingWindow:
         float(cfg["video"]["aspect_tol"]),
         antialias=bool(cfg["video"].get("antialias", False)),
     )
-    obs7 = batch[OBS_STATE][index].numpy()
-    cmd7 = batch[ACTION][index].numpy()
-    observed = droid_pose8(obs7[:, :6], obs7[:, 6])
-    commanded = droid_pose8(cmd7[:, :6], cmd7[:, 6])
+    observed, commanded = droid7_to_pose8(batch[OBS_STATE][index]), droid7_to_pose8(batch[ACTION][index])
     starts = [off for off, _ in geometry]
     actions = [
         pose8_to_10d(commanded[sk : sk + ln], anchor8=observed[sk])
@@ -108,8 +101,8 @@ def reference_window(policy, batch: dict, index: int) -> TrainingWindow:
     return TrainingWindow(
         frames=clip[0].permute(1, 0, 2, 3).to(torch.uint8).contiguous(),
         prompt=batch["task"][index],
-        actions_rel=np.concatenate(actions, axis=0),
-        proprio_abs=pose8_to_10d(observed[starts]),
+        actions_rel=torch.cat(actions).numpy(),
+        proprio_abs=pose8_to_10d(observed[starts]).numpy(),
         meta={},
     )
 
@@ -152,17 +145,18 @@ def test_training_windows_follow_the_praxis_data_recipe() -> None:
 
 
 def test_window_poses_match_the_upstream_praxis_package() -> None:
-    """The vendored pose and canvas functions give the bits of the praxis repository's."""
+    """The pose functions give the bits of the praxis repository's."""
     praxis_data = pytest.importorskip("praxis.train.data")
     praxis_io = pytest.importorskip("praxis.robot_io")
     rng = np.random.default_rng(0)
     cart = rng.uniform(-1, 1, size=(30, 6)).astype(np.float32)
     grip = rng.uniform(-0.2, 1.2, size=30).astype(np.float32)
-    ours, theirs = droid_pose8(cart, grip), praxis_data.droid_pose8(cart, grip)
-    assert np.array_equal(ours, theirs)
+    ours = droid7_to_pose8(torch.from_numpy(np.column_stack([cart, grip])))
+    theirs = praxis_data.droid_pose8(cart, grip)
+    assert np.array_equal(ours.numpy(), theirs)
     rel_ours = pose8_to_10d(ours[1:10], anchor8=ours[0])
     rel_theirs = praxis_io.pose8_to_10d(theirs[1:10], anchor8=theirs[0])
-    assert np.array_equal(rel_ours, rel_theirs)
+    assert np.array_equal(rel_ours.numpy(), rel_theirs)
 
 
 def test_forward_matches_the_praxis_objective() -> None:
