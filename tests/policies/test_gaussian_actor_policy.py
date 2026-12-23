@@ -20,10 +20,15 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 
 import torch  # noqa: E402
 from torch import Tensor, nn  # noqa: E402
+from torch.distributions import Distribution, MultivariateNormal  # noqa: E402
 
 from lerobot.configs.types import FeatureType, PolicyFeature  # noqa: E402
 from lerobot.policies.gaussian_actor.configuration_gaussian_actor import GaussianActorConfig  # noqa: E402
-from lerobot.policies.gaussian_actor.modeling_gaussian_actor import MLP, GaussianActorPolicy  # noqa: E402
+from lerobot.policies.gaussian_actor.modeling_gaussian_actor import (  # noqa: E402
+    MLP,
+    GaussianActorPolicy,
+    TanhMultivariateNormalDiag,
+)
 from lerobot.rl.algorithms.sac import SACAlgorithm, SACAlgorithmConfig  # noqa: E402
 from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_STATE  # noqa: E402
 from lerobot.utils.random_utils import seeded_context, set_seed  # noqa: E402
@@ -81,6 +86,18 @@ def test_mlp_with_custom_final_activation():
     y = mlp(x)
     assert y.shape == (1, 256)
     assert (y >= -1).all() and (y <= 1).all()
+
+
+def test_actor_distribution_takes_variances_and_refuses_nan(monkeypatch):
+    # A `torch.compile` in another test turns the checks off for the whole process.
+    monkeypatch.setattr(Distribution, "_validate_args", True)
+    loc, variance, value = torch.randn(3, 6), torch.rand(3, 6) + 0.1, torch.randn(3, 6)
+    expected = MultivariateNormal(loc, torch.diag_embed(variance)).log_prob(value)
+    torch.testing.assert_close(TanhMultivariateNormalDiag(loc, variance).base_dist.log_prob(value), expected)
+    with pytest.raises(ValueError, match="Expected parameter loc"):
+        TanhMultivariateNormalDiag(loc * float("nan"), variance)
+    monkeypatch.setattr(Distribution, "_validate_args", False)
+    TanhMultivariateNormalDiag(loc * float("nan"), variance)
 
 
 def test_gaussian_actor_policy_with_default_args():

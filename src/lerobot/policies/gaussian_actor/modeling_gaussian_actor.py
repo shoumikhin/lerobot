@@ -22,7 +22,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 from torch import Tensor
-from torch.distributions import MultivariateNormal, TanhTransform, Transform, TransformedDistribution
+from torch.distributions import Independent, Normal, TanhTransform, Transform, TransformedDistribution
 
 from lerobot.configs import PolicyFeature
 from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_STATE
@@ -662,7 +662,10 @@ class RescaleFromTanh(Transform):
 
 class TanhMultivariateNormalDiag(TransformedDistribution):
     def __init__(self, loc, scale_diag, low=None, high=None):
-        base_dist = MultivariateNormal(loc, torch.diag_embed(scale_diag))
+        # `scale_diag` holds variances. A MultivariateNormal needs a Cholesky step, which ExecuTorch cannot run.
+        # The checks stop a NaN observation. An exported program leaves them out.
+        check = False if torch.compiler.is_exporting() else None
+        base_dist = Independent(Normal(loc, scale_diag.sqrt(), validate_args=check), 1)
 
         transforms = [TanhTransform(cache_size=1)]
 
