@@ -50,6 +50,7 @@ from lerobot.policies.groot.processor_groot import (
     _transform_n1_7_image_for_vlm_torch,
     make_groot_pre_post_processors,
 )
+from lerobot.policies.groot.utils import relative_eef_to_absolute
 from lerobot.processor import (
     AbsoluteActionsProcessorStep,
     PolicyProcessorPipeline,
@@ -1513,6 +1514,15 @@ def test_groot_n1_7_action_decode_rejects_stepwise_native_relative_actions():
 
     with pytest.raises(NotImplementedError, match="cannot decode native relative actions one step at a time"):
         decode_step({TransitionKey.ACTION: torch.zeros(1, 6)})
+
+
+def test_a_relative_pose_moves_and_turns_in_the_frame_of_the_state():
+    # The hand is a quarter turn about z, so its x points along the robot's y.
+    state = torch.tensor([[1.0, 2, 3, 0, -1, 0, 1, 0, 0]])
+    # One step along x with a quarter turn about x, its 2 rows neither of length 1 nor perpendicular.
+    action = torch.tensor([[[1.0, 0, 0, 2, 0, 0, 1, 0, -1]]])
+    pose = relative_eef_to_absolute(action, state)
+    torch.testing.assert_close(pose, torch.tensor([[[1.0, 3, 3, 0, 0, 1, 1, 0, 0]]]))
 
 
 def test_groot_n1_7_action_decode_requires_gripper_key_for_libero_transform():

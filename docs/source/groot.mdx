@@ -224,6 +224,10 @@ uv run lerobot-rollout \
 > [!NOTE]
 > Loading a fine-tuned checkpoint reads the base model's `config.json` from `policy.base_model_path`, but not its weights. A local folder should also hold the base model's `processor_config.json`, which gives the action horizon of the robots it lists.
 
+## Export
+
+[`lerobot-export`](./export) compiles a fine-tuned GR00T N1.7 into a bundle that runs without PyTorch. Merge a PEFT adapter into its base policy first.
+
 ## License
 
 GR00T N1.7 is released under the [NVIDIA Open Model License Agreement](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/).

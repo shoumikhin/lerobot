@@ -34,6 +34,7 @@ from lerobot.policies import make_pre_post_processors  # noqa: E402
 from lerobot.policies.factory import get_policy_class  # noqa: E402
 from lerobot.utils.import_utils import is_package_available  # noqa: E402
 from tests.export import (  # noqa: E402
+    tiny_groot,
     tiny_lawam,
     tiny_pi0,
     tiny_pi05,
@@ -189,6 +190,17 @@ PI0 = Chain(
     tiny=tiny_pi0.use_tiny_pi0,
     check=pi0_programs_hold_only_their_weights,
 )
+GROOT = Chain(
+    lambda folder, patch: tiny_groot.save_checkpoint(folder, "torchvision"),
+    # A task the export never saw.
+    tasks=(tiny_groot.TASK, "stop then pick up the cube"),
+    programs=["actions", "keys_values", "language_model_0", "language_model_1", "step_0", "step_1", "vision"],
+    # On this random tiny GR00T the chained parts and the whole policy differ by up to 3.7e-05 on a busy CPU,
+    # as float32 sums run in another order, which is over the 2e-05 default for real checkpoints.
+    args=("--tolerance=1e-4",),
+    lora=["action_head"],
+    marks=(tiny_groot.EXTRAS,),
+)
 LAWAM_BACKEND = "model.policy_backend"
 LAWAM_TEXT = f"{LAWAM_BACKEND}.vlm.model.language_model"
 # The text embedding tables stay out of the embed programs of LaWAM and VLA-JEPA, which hold the prompt's embeddings.
@@ -233,6 +245,7 @@ VLA_JEPA = Chain(
 CHAINS = {
     "pi05_absolute": PI05,
     "pi05_relative": replace(PI05, save=save_pi05(relative_actions=True), lora=None),
+    "groot_torchvision": GROOT,
     "pi0_absolute": PI0,
     "smolvla": Chain(
         save_smolvla,

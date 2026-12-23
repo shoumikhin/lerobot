@@ -17,7 +17,7 @@
 import logging
 import random
 from copy import copy, deepcopy
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -1527,7 +1527,7 @@ class GrootN17PackInputsStep(ProcessorStep):
     video_modality_keys: list[str] | None = None
     raw_stats: dict[str, Any] | None = None
     modality_config: dict[str, Any] | None = None
-    _last_raw_state: dict[str, np.ndarray] | None = field(default=None, init=False, repr=False)
+    _last_raw_state: dict[str, torch.Tensor] | None = field(default=None, init=False, repr=False)
     _warned_image_keys: bool = field(default=False, init=False, repr=False)
 
     def _ordered_image_keys(self, obs: dict[str, Any]) -> list[str]:
@@ -1804,9 +1804,9 @@ class GrootN17PackInputsStep(ProcessorStep):
             if not isinstance(state_keys, list):
                 return
 
-            raw_state = state.detach().cpu().float().numpy()
+            raw_state = state.detach().float()
             start_idx = 0
-            grouped: dict[str, np.ndarray] = {}
+            grouped: dict[str, torch.Tensor] = {}
             for key in state_keys:
                 if not isinstance(key, str):
                     continue
@@ -1981,7 +1981,7 @@ class GrootN17PackInputsStep(ProcessorStep):
             "modality_config": self.modality_config,
         }
 
-    def get_cached_raw_state(self) -> dict[str, np.ndarray] | None:
+    def get_cached_raw_state(self) -> dict[str, torch.Tensor] | None:
         """Return the latest unnormalized state split by checkpoint modality key."""
 
         return self._last_raw_state
@@ -2210,21 +2210,21 @@ def _n1_7_decode_stats_for_action(
     return np.asarray(stats[min_name], dtype=np.float32), np.asarray(stats[max_name], dtype=np.float32)
 
 
-def _unnormalize_min_max(action: np.ndarray, min_v: np.ndarray, max_v: np.ndarray) -> np.ndarray:
-    return (np.clip(action, -1.0, 1.0) + 1.0) * 0.5 * (max_v - min_v) + min_v
+def _unnormalize_min_max(action: torch.Tensor, min_v: torch.Tensor, max_v: torch.Tensor) -> torch.Tensor:
+    return (action.clamp(-1.0, 1.0) + 1.0) * 0.5 * (max_v - min_v) + min_v
 
 
-def _n1_7_decode_valid_horizon(action_config: dict[str, Any], action_np: np.ndarray) -> int | None:
-    if action_np.ndim != 3:
+def _n1_7_decode_valid_horizon(action_config: dict[str, Any], action: torch.Tensor) -> int | None:
+    if action.ndim != 3:
         return None
     delta_indices = action_config.get("delta_indices", [])
     if not isinstance(delta_indices, list) or not delta_indices:
         return None
-    return max(1, min(action_np.shape[1], len(delta_indices)))
+    return max(1, min(action.shape[1], len(delta_indices)))
 
 
 def _n1_7_action_group_slice(
-    action_keys: list[Any], decoded_groups: dict[str, np.ndarray], target_key: str
+    action_keys: list[Any], decoded_groups: dict[str, torch.Tensor], target_key: str
 ) -> slice:
     start_idx = 0
     for key in action_keys:
@@ -2240,12 +2240,12 @@ def _n1_7_action_group_slice(
 
 
 def _apply_n1_7_action_decode_transform(
-    decoded: np.ndarray,
+    decoded: torch.Tensor,
     *,
     transform: str | None,
     action_keys: list[Any],
-    decoded_groups: dict[str, np.ndarray],
-) -> np.ndarray:
+    decoded_groups: dict[str, torch.Tensor],
+) -> torch.Tensor:
     if transform is None:
         return decoded
 
@@ -2259,10 +2259,10 @@ def _apply_n1_7_action_decode_transform(
         if gripper_slice.stop - gripper_slice.start != 1:
             raise ValueError("N1.7 LIBERO action decode transform expects a scalar gripper action.")
 
-        transformed = decoded.copy()
-        gripper = transformed[..., gripper_slice]
-        transformed[..., gripper_slice] = -np.sign(2.0 * gripper - 1.0)
-        return transformed
+        gripper = -torch.sign(2.0 * decoded[..., gripper_slice] - 1.0)
+        return torch.cat(
+            (decoded[..., : gripper_slice.start], gripper, decoded[..., gripper_slice.stop :]), dim=-1
+        )
 
     raise ValueError(f"Unsupported N1.7 action decode transform '{transform}'.")
 
@@ -2312,8 +2312,8 @@ class GrootN17ActionDecodeStep(PolicyActionProcessorStep):
         if not isinstance(action_keys, list) or not isinstance(action_configs, list):
             return action
 
-        action_np = action.detach().cpu().float().numpy()
-        if self.use_relative_action and action_np.ndim != 3:
+        chunk = action.detach().float()
+        if self.use_relative_action and chunk.ndim != 3:
             raise NotImplementedError(
                 "GrootN17ActionDecodeStep cannot decode native relative actions one step at a time. "
                 "Decode the full action chunk returned by predict_action_chunk while the matching "
@@ -2322,13 +2322,13 @@ class GrootN17ActionDecodeStep(PolicyActionProcessorStep):
         # The sync action queue postprocesses popped actions as (B, D); decode
         # them as single-step (B, 1, D) chunks and squeeze the horizon back at
         # the end so both ranks share the chunk decode logic below.
-        squeeze_horizon = action_np.ndim == 2
+        squeeze_horizon = chunk.ndim == 2
         if squeeze_horizon:
-            action_np = action_np[:, None, :]
-        valid_horizon = _n1_7_decode_valid_horizon(action_config, action_np)
+            chunk = chunk[:, None, :]
+        valid_horizon = _n1_7_decode_valid_horizon(action_config, chunk)
         if valid_horizon is not None:
-            action_np = action_np[:, :valid_horizon]
-        decoded_groups: dict[str, np.ndarray] = {}
+            chunk = chunk[:, :valid_horizon]
+        decoded_groups: dict[str, torch.Tensor] = {}
         start_idx = 0
         for idx, key in enumerate(action_keys):
             if not isinstance(key, str):
@@ -2344,14 +2344,15 @@ class GrootN17ActionDecodeStep(PolicyActionProcessorStep):
                 if idx < len(action_configs) and isinstance(action_configs[idx], dict)
                 else {}
             )
-            normalized = action_np[..., start_idx : start_idx + dim]
-            min_v, max_v = _n1_7_decode_stats_for_action(
+            normalized = chunk[..., start_idx : start_idx + dim]
+            stats = _n1_7_decode_stats_for_action(
                 self.raw_stats,
                 key,
                 cfg,
                 use_relative_action=self.use_relative_action,
                 use_percentiles=self.use_percentiles,
             )
+            min_v, max_v = (torch.from_numpy(bound).to(chunk.device) for bound in stats)
             # Per-timestep stats carry one row per chunk step; align them with
             # the decoded horizon (chunks always start at step 0, and a popped
             # (B, D) action is decoded as step 0).
@@ -2380,7 +2381,7 @@ class GrootN17ActionDecodeStep(PolicyActionProcessorStep):
                 state_key = cfg.get("state_key") or key
                 if state_key not in raw_state:
                     raise KeyError(f"Missing cached raw state '{state_key}' for relative N1.7 action '{key}'")
-                reference = raw_state[state_key]
+                reference = raw_state[state_key].to(chunk.device)
                 action_type = config_value(cfg.get("type"))
                 action_format = config_value(cfg.get("format"))
                 if action_type == "non_eef":
@@ -2393,9 +2394,9 @@ class GrootN17ActionDecodeStep(PolicyActionProcessorStep):
         if not decoded_groups:
             return action
 
-        decoded = np.concatenate(
+        decoded = torch.cat(
             [decoded_groups[key] for key in action_keys if isinstance(key, str) and key in decoded_groups],
-            axis=-1,
+            dim=-1,
         )
         if self.env_action_dim and decoded.shape[-1] > self.env_action_dim:
             decoded = decoded[..., : self.env_action_dim]
@@ -2407,7 +2408,12 @@ class GrootN17ActionDecodeStep(PolicyActionProcessorStep):
         )
         if squeeze_horizon:
             decoded = decoded[:, 0]
-        return torch.as_tensor(decoded, dtype=action.dtype, device=action.device)
+        return decoded.to(action.dtype)
+
+    def without_threshold(self) -> "GrootN17ActionDecodeStep":
+        """The step without the LIBERO decode transform, for `lerobot-export`'s check (see `action_pipelines`)."""
+        libero = self.action_decode_transform == GROOT_ACTION_DECODE_TRANSFORM_LIBERO
+        return replace(self, action_decode_transform=None) if libero else self
 
     def transform_features(self, features):
         return features
@@ -2483,6 +2489,11 @@ class GrootActionUnpackUnnormalizeStep(PolicyActionProcessorStep):
             action[..., -1] = gripper
 
         return action
+
+    def without_threshold(self) -> "GrootActionUnpackUnnormalizeStep":
+        """The step with the LIBERO gripper not binarized, for `lerobot-export`'s check (see `action_pipelines`)."""
+        binarized = self.libero_gripper_action and self.libero_gripper_binarize
+        return replace(self, libero_gripper_binarize=False) if binarized else self
 
     def transform_features(self, features):
         return features

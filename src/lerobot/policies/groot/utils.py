@@ -186,36 +186,20 @@ def flatten_n1_7_modality_stats(
     return flattened
 
 
-def rot6d_to_matrix(rot6d: np.ndarray) -> np.ndarray:
-    rows: np.ndarray = rot6d.reshape(2, 3).astype(np.float64)
-    row1 = rows[0] / np.linalg.norm(rows[0])
-    row2 = rows[1] - np.dot(row1, rows[1]) * row1
-    row2 = row2 / np.linalg.norm(row2)
-    row3 = np.cross(row1, row2)
-    return np.vstack([row1, row2, row3])
+def rot6d_to_matrix(rot6d: torch.Tensor) -> torch.Tensor:
+    row1, row2 = rot6d.unflatten(-1, (2, 3)).unbind(-2)
+    row1 = row1 / row1.norm(dim=-1, keepdim=True)
+    row2 = row2 - (row1 * row2).sum(-1, keepdim=True) * row1
+    row2 = row2 / row2.norm(dim=-1, keepdim=True)
+    return torch.stack((row1, row2, torch.linalg.cross(row1, row2)), dim=-2)
 
 
-def xyz_rot6d_to_homogeneous(xyz_rot6d: np.ndarray) -> np.ndarray:
-    transform = np.eye(4, dtype=np.float64)
-    transform[:3, :3] = rot6d_to_matrix(xyz_rot6d[3:])
-    transform[:3, 3] = xyz_rot6d[:3]
-    return transform
-
-
-def homogeneous_to_xyz_rot6d(transform: np.ndarray) -> np.ndarray:
-    return np.concatenate([transform[:3, 3], transform[:2, :3].reshape(-1)], axis=0)
-
-
-def relative_eef_to_absolute(action: np.ndarray, reference_state: np.ndarray) -> np.ndarray:
+def relative_eef_to_absolute(action: torch.Tensor, reference_state: torch.Tensor) -> torch.Tensor:
     """Convert relative EEF deltas in xyz+rot6d format to absolute EEF poses."""
-
-    out = np.empty_like(action, dtype=np.float64)
-    for batch_idx in range(action.shape[0]):
-        reference = xyz_rot6d_to_homogeneous(reference_state[batch_idx])
-        for timestep in range(action.shape[1]):
-            relative = xyz_rot6d_to_homogeneous(action[batch_idx, timestep])
-            out[batch_idx, timestep] = homogeneous_to_xyz_rot6d(reference @ relative)
-    return out.astype(np.float32)
+    turn = rot6d_to_matrix(reference_state[:, None, 3:])
+    rotation = turn @ rot6d_to_matrix(action[..., 3:])
+    xyz = (turn @ action[..., :3, None])[..., 0] + reference_state[:, None, :3]
+    return torch.cat((xyz, rotation[..., :2, :].flatten(-2)), dim=-1)
 
 
 def infer_n1_7_batch_size_and_device(
