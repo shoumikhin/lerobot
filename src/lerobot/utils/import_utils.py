@@ -265,8 +265,8 @@ def make_device_from_device_class(config: ChoiceRegistry) -> Any:
     )
 
 
-PluginKind = Literal["robot", "camera", "teleoperator", "policy", "env", "strategy"]
-# What a command loads unless it names its kinds.
+PluginKind = Literal["robot", "camera", "teleoperator", "policy", "env", "strategy", "backend"]
+# What a command loads unless it names its kinds. An export backend loads only where it is used.
 PLUGIN_KINDS: tuple[PluginKind, ...] = ("robot", "camera", "teleoperator", "policy", "env", "strategy")
 
 

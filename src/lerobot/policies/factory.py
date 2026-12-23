@@ -31,6 +31,7 @@ from huggingface_hub.errors import EntryNotFoundError
 
 if TYPE_CHECKING:
     from lerobot.datasets import LeRobotDatasetMetadata
+    from lerobot.export import ExportRecipe
 
 from lerobot.configs import FeatureType, PreTrainedConfig
 from lerobot.envs import EnvConfig, env_to_policy_features
@@ -52,11 +53,13 @@ from .pretrained import PreTrainedPolicy
 from .utils import validate_visual_features_consistency
 
 if TYPE_CHECKING or _peft_available:
-    from peft import PeftConfig, PeftModel, get_peft_model
+    from peft import PeftConfig, PeftModel, get_peft_model, get_peft_model_state_dict, load_peft_weights
 else:
     PeftConfig = None
     PeftModel = None
     get_peft_model = None
+    get_peft_model_state_dict = None
+    load_peft_weights = None
 
 PEFT_ADAPTER_CONFIG_NAME = "adapter_config.json"
 
@@ -260,11 +263,14 @@ def has_peft_adapter_config(
     return True
 
 
-def load_pretrained_policy(policy_config: PreTrainedConfig) -> PreTrainedPolicy:
+def load_pretrained_policy(policy_config: PreTrainedConfig, strict: bool | None = None) -> PreTrainedPolicy:
     """Load a trained policy for inference, or the base policy with its PEFT adapter applied.
 
-    The adapter and the base model keep their own revisions.
+    The adapter and the base model keep their own revisions. `strict` is passed to the policy's
+    `from_pretrained`, and also refuses an adapter file that lacks any of the adapter's weights; `None` keeps
+    the policy's own default.
     """
+    load_options: dict[str, Any] = {} if strict is None else {"strict": strict}
     pretrained_path = policy_config.pretrained_path
     if pretrained_path is None:
         raise ValueError("No checkpoint to load: pass --policy.path (pretrained_path in the policy config).")
@@ -277,6 +283,7 @@ def load_pretrained_policy(policy_config: PreTrainedConfig) -> PreTrainedPolicy:
             pretrained_path,
             config=policy_config,
             revision=pretrained_revision,
+            **load_options,
         )
 
     require_package("peft", extra="peft")
@@ -293,6 +300,7 @@ def load_pretrained_policy(policy_config: PreTrainedConfig) -> PreTrainedPolicy:
         pretrained_name_or_path=peft_config.base_model_name_or_path,
         config=policy_config,
         revision=peft_config.revision,
+        **load_options,
     )
     model = PeftModel.from_pretrained(
         policy,
@@ -301,7 +309,36 @@ def load_pretrained_policy(policy_config: PreTrainedConfig) -> PreTrainedPolicy:
         revision=pretrained_revision,
         torch_device="cpu",
     )
+    if strict:
+        # PEFT only warns about an adapter weight its file lacks, which then keeps its random start.
+        saved = load_peft_weights(
+            adapter_path,
+            device="cpu",
+            revision=pretrained_revision,
+            key_mapping=getattr(policy, "_checkpoint_conversion_mapping", None),
+        )
+        if missing := sorted(get_peft_model_state_dict(model).keys() - saved.keys()):
+            raise ValueError(
+                f"The PEFT adapter at {pretrained_path} lacks {len(missing)} of its weights, such as "
+                f"{missing[0]}."
+            )
     return model
+
+
+def get_export_recipe_class(config: PreTrainedConfig) -> type[ExportRecipe]:
+    """The policy's own export recipe, from `export_<type>.py` beside its configuration, or the default one."""
+    from lerobot.export import ActionChunkRecipe
+
+    config_class = type(config)
+    module = _import_sibling_policy_module(config_class, "export")
+    if module is None:
+        return ActionChunkRecipe
+    name = config_class.__name__.removesuffix("Config") + "ExportRecipe"
+    recipe = getattr(module, name, None)
+    # For a plugin in one file the lookup gives that file, which needs no recipe.
+    if recipe is None and module.__name__ != config_class.__module__:
+        raise ValueError(f"{module.__name__} must define the export recipe {name}.")
+    return recipe or ActionChunkRecipe
 
 
 def make_policy(

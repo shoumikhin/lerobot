@@ -16,6 +16,8 @@
 
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -85,6 +87,44 @@ def test_the_bundle_check_decodes_the_tokens_without_torch(token_bundle, monkeyp
     # The check does not look in the current folder, so the test runtime's module comes from PYTHONPATH.
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, [str(REPO), os.environ.get("PYTHONPATH")])))
     assert "Bundle test case: largest difference" in assert_runs_without_torch(CHECK_BUNDLE, str(path))
+
+
+# A locale whose encoding is ASCII, which Python neither turns into UTF-8 nor overrides with its UTF-8 mode.
+ASCII_LOCALE = {"LC_ALL": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
+
+WRITE_TOKENIZER = """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+from lerobot.export.bundle import write_bundle
+
+folder = Path(sys.argv[1])
+manifest = SimpleNamespace()
+case = SimpleNamespace(
+    frame={}, actions=np.zeros((1, 1), np.float32), noise=None, actions_mask=None
+)
+tokens = SimpleNamespace(tokenizer='{"\\u0120a": 1}')
+write_bundle(SimpleNamespace(path=folder, manifest=manifest), case, action_tokens=tokens)
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="sets an ASCII locale through the environment")
+def test_the_fast_tokenizer_is_written_and_read_as_utf8_in_an_ascii_locale(token_bundle, tmp_path):
+    """Byte-level BPE vocabularies, such as FAST's, hold characters like U+0120 that ASCII cannot encode."""
+    env = {**os.environ, **ASCII_LOCALE}
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(REPO), os.environ.get("PYTHONPATH")]))
+    folder = tmp_path / "written"
+    folder.mkdir()
+    subprocess.run([sys.executable, "-c", WRITE_TOKENIZER, str(folder)], env=env, check=True)
+    assert (folder / ACTION_TOKENIZER).read_bytes() == '{"\u0120a": 1}'.encode()
+    path = token_bundle
+    assert not (path / ACTION_TOKENIZER).read_bytes().isascii()
+    subprocess.run(
+        [sys.executable, "-m", "lerobot.scripts.lerobot_check_bundle", str(path)], env=env, check=True
+    )
 
 
 def test_engine_refuses_tokens_that_do_not_start_as_the_policy_checks(token_bundle):

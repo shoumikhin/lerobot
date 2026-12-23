@@ -15,9 +15,11 @@
 """A bundle's task tokens: the prompt text, the token rows, new tasks, and the task an engine runs."""
 
 import json
+import stat
 import sys
 from collections import Counter
 from dataclasses import asdict
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -37,10 +39,15 @@ from lerobot.bundle.manifest import (
     TEST_CASE,
     TOKENIZER,
     Bundle,
+    BundleManifest,
+    ProgramFiles,
+    ProgramRun,
     TaskTokens,
 )
 from lerobot.bundle.task_tokens import TaskEncoder, clean
-from lerobot.utils.constants import OBS_STATE
+from lerobot.export.bundle import write_bundle
+from lerobot.export.recipe import TaskTokenData
+from lerobot.utils.constants import ACTION, OBS_STATE
 from tests.export.torch_backend import make_bundle, record_places
 from tests.torch_free import assert_runs_without_torch
 
@@ -65,6 +72,56 @@ def write_task_files(folder, table: Tensor, known: dict[str, list[int]]) -> Task
     save_file({"embeddings": table}, folder / EMBEDDINGS)
     (folder / KNOWN_TASKS).write_text(json.dumps(known))
     return TaskTokens(OPS, 6)
+
+
+def write_task_bundle(tmp_path, tokens: TaskTokenData | None, spec: TaskTokens | None, frame=None):
+    """Write a bundle of the exported task "pick the cube" with `write_bundle`, as the export does."""
+    folder = tmp_path / "bundle"
+    folder.mkdir(parents=True)
+    manifest = BundleManifest(
+        backend="b",
+        runtime="r",
+        programs={"m": ProgramFiles("m")},
+        runs=[ProgramRun("m", [OBS_STATE], [ACTION])],
+        task_tokens=spec,
+        task="pick the cube",
+        action_scale=[1.0],
+        tolerance=0.1,
+    )
+    frame = {OBS_STATE: np.zeros(1, np.float32)} if frame is None else frame
+    case = SimpleNamespace(frame=frame, actions=np.zeros((1, 1), np.float32), noise=None, actions_mask=None)
+    write_bundle(SimpleNamespace(path=folder, manifest=manifest), case, task_tokens=tokens)
+    return folder
+
+
+def test_the_export_writes_task_files_that_others_can_read_and_the_bundle_reads_back(tmp_path):
+    """safetensors' own save_file makes files only their owner can read."""
+    table = torch.randn(len(WORDS), 2).to(torch.bfloat16)
+    spec = write_task_files(tmp_path, table, {})
+    tokens = TaskTokenData(OPS, tmp_path / TOKENIZER, table, {"pick the cube": PICK}, 6)
+    folder = write_task_bundle(tmp_path, tokens, spec)
+    (tmp_path / "new").touch()
+    usual = stat.S_IMODE((tmp_path / "new").stat().st_mode)
+    assert stat.S_IMODE((folder / EMBEDDINGS).stat().st_mode) == usual
+    encoder = TaskEncoder(folder, spec)
+    assert encoder.ids("pick the cube") == PICK and encoder.ids("place the box") == PLACE
+    np.testing.assert_array_equal(encoder("pick the cube")[0][:5], table[PICK].float().numpy())
+
+
+@pytest.mark.parametrize(
+    "known, frame, table, error",
+    [
+        ({"place the box": PLACE}, None, None, "known tasks do not hold the exported task 'pick the cube'"),
+        (None, {TASK_LENGTH: np.array([5])}, None, r"frame holds \['task_length'\], which the bundle makes"),
+        (None, None, torch.ones(len(WORDS), 2).half(), "embedding table is torch.float16"),
+    ],
+)
+def test_the_export_refuses_task_tokens_a_bundle_would_fail_on(tmp_path, known, frame, table, error):
+    spec = write_task_files(tmp_path, torch.ones(len(WORDS), 2), {})
+    table = torch.ones(len(WORDS), 2) if table is None else table
+    tokens = TaskTokenData(OPS, tmp_path / TOKENIZER, table, known or {"pick the cube": PICK}, 6)
+    with pytest.raises(ValueError, match=error):
+        write_task_bundle(tmp_path, tokens, spec, frame)
 
 
 @pytest.mark.parametrize(
@@ -137,6 +194,18 @@ def test_a_tokenizer_that_splits_any_known_task_differently_is_refused(tmp_path,
     tokens = TaskEncoder(tmp_path, write_task_files(tmp_path, torch.randn(len(WORDS), 4), known))
     with pytest.raises(ValueError, match="splits the tasks known at export into other tokens"):
         tokens.ids("pick it")
+
+
+def test_a_bundle_without_a_tokenizer_runs_only_its_known_tasks(tmp_path):
+    table = torch.randn(len(WORDS), 2).to(torch.bfloat16)
+    spec = write_task_files(tmp_path, table, {})
+    tokens = TaskTokenData(OPS, None, table, {"pick the cube": PICK, "pick it": PICK_IT}, 6)
+    folder = write_task_bundle(tmp_path, tokens, spec)
+    assert not (folder / TOKENIZER).exists()
+    encoder = TaskEncoder(folder, spec)
+    assert encoder.ids("pick the cube") == PICK and encoder.ids(" pick_it") == PICK_IT
+    with pytest.raises(ValueError, match="runs only the tasks known at export, not 'place the box'"):
+        encoder.ids("place the box")
 
 
 def test_engine_refuses_a_task_a_bundle_without_a_tokenizer_does_not_know(tmp_path):

@@ -291,6 +291,15 @@ praxis = ["lerobot[transformers-dep]"]
 # Remote inference transport and serialization.
 remote = ["eclipse-zenoh>=1.9.0,<1.11.0", "msgpack>=1.1.0,<2.0.0"]
 peft = ["lerobot[transformers-dep]", "lerobot[peft-dep]"]
+# What lerobot-export needs besides a compiler. ExecuTorch and the compilers of its backends are installed next to
+# this extra (see docs/source/export.mdx): ExecuTorch pins one torch release, and uv's single lock would then hold
+# every extra at it, as with vllm (see ``annotations``).
+export = [
+    # lerobot-export loads the policy straight onto a GPU, and transformers then needs accelerate to load the
+    # models a policy builds from a checkpoint, such as its vision or text encoder.
+    "lerobot[accelerate-dep]",
+    "psutil>=5.9,<8.0",
+]
 
 # Annotation pipeline (lerobot-annotate). The only backend is ``openai``,
 # which talks to any OpenAI-compatible server (``vllm serve`` /
@@ -422,6 +431,7 @@ lerobot-edit-dataset="lerobot.scripts.lerobot_edit_dataset:main"
 lerobot-setup-can="lerobot.scripts.lerobot_setup_can:main"
 lerobot-annotate="lerobot.scripts.lerobot_annotate:main"
 lerobot-rollout="lerobot.scripts.lerobot_rollout:main"
+lerobot-export="lerobot.scripts.lerobot_export:main"
 lerobot-policy-server="lerobot.scripts.lerobot_policy_server:main"
 lerobot-score="lerobot.scripts.lerobot_score:main"
 

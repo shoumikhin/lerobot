@@ -25,6 +25,7 @@ from lerobot.bundle import target
 from lerobot.bundle.engine import BundleEngine
 from lerobot.bundle.manifest import MANIFEST, Bundle, Target
 from tests.export.numpy_bundle import make_numpy_bundle
+from tests.export.torch_backend import TorchTestBackend
 
 ORIN = Target("Orin", "8.7")
 
@@ -159,3 +160,14 @@ def test_the_engine_checks_the_runtime_packages_before_any_program_loads(tmp_pat
     (bundle / "model.npy").unlink()
     with pytest.raises(RuntimeError, match="exported with numpy 0.1, and this machine has"):
         BundleEngine(Bundle.read(bundle))
+
+
+@pytest.mark.parametrize(("device", "recorded"), [("cpu", None), ("cuda", ORIN)])
+def test_a_backend_records_the_gpu_it_builds_on(monkeypatch, device, recorded):
+    monkeypatch.setattr(TorchTestBackend, "device", device)
+    monkeypatch.setattr(
+        target.ctypes, "CDLL", lambda name: FakeDriver([("Orin", "8.7"), ("NVIDIA A100", "8.0")])
+    )
+    assert TorchTestBackend().target() == recorded
+    # What the export records, the engine reads the same way on the same GPU.
+    target.check_target(recorded)
