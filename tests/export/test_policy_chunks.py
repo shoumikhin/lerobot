@@ -33,6 +33,7 @@ from lerobot.configs import PreTrainedConfig  # noqa: E402
 from lerobot.policies import make_pre_post_processors  # noqa: E402
 from lerobot.policies.factory import get_policy_class  # noqa: E402
 from tests.export import (  # noqa: E402
+    tiny_pi0,
     tiny_pi05,
     tiny_smolvla,
 )
@@ -66,6 +67,11 @@ def save_pi05(relative_actions: bool) -> Callable[[Path, pytest.MonkeyPatch], Pa
         return folder / "checkpoint"
 
     return save
+
+
+def save_pi0(folder: Path, patch: pytest.MonkeyPatch) -> Path:
+    tiny_pi0.save_checkpoint(folder / "checkpoint", patch)
+    return folder / "checkpoint"
 
 
 def save_smolvla(folder: Path, patch: pytest.MonkeyPatch) -> Path:
@@ -112,6 +118,18 @@ PALIGEMMA_PARTS = {
 }
 EXPERT = "model.paligemma_with_expert.gemma_expert.model"
 ACTION_PROJECTIONS = ("model.action_in_proj", "model.action_out_proj")
+pi0_programs_hold_only_their_weights = programs_hold_only_their_weights(
+    PALIGEMMA_PARTS
+    | {
+        "step": (
+            EXPERT,
+            "model.state_proj",
+            *ACTION_PROJECTIONS,
+            "model.action_time_mlp_in",
+            "model.action_time_mlp_out",
+        )
+    }
+)
 # pi0.5's step holds a table of each timestep's adaptive norms instead of the time MLP and the norms' layers.
 pi05_programs_hold_only_their_weights = programs_hold_only_their_weights(
     PALIGEMMA_PARTS | {"step": (EXPERT, *ACTION_PROJECTIONS)}, transformed=("norm.dense",)
@@ -144,9 +162,17 @@ PI05 = Chain(
     lora=["action_out_proj"],
     check=pi05_programs_hold_only_their_weights,
 )
+PI0 = Chain(
+    save_pi0,
+    tasks=(TASK,),
+    programs=["actions", "embed", "language_model_0", "language_model_1", "step"],
+    tiny=tiny_pi0.use_tiny_pi0,
+    check=pi0_programs_hold_only_their_weights,
+)
 CHAINS = {
     "pi05_absolute": PI05,
     "pi05_relative": replace(PI05, save=save_pi05(relative_actions=True), lora=None),
+    "pi0_absolute": PI0,
     "smolvla": Chain(
         save_smolvla,
         tasks=(TASK,),
