@@ -28,6 +28,9 @@ sys.modules["lerobot.policies.act.export_act"] = checked_recipe
 PLUGINS = {
     "lerobot_backend_test_torch": "import tests.export.torch_backend",
     "lerobot_policy_test_act_checked": ACT_RECIPE,
+    "lerobot_robot_test_recording": "from tests.export.numpy_bundle import RecordingRobotConfig",
+    # As an installed robot plugin may.
+    "lerobot_robot_test_torch": "import torch",
 }
 
 
