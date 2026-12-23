@@ -88,6 +88,7 @@ RECIPES = {
     "dm05_no_state": Recipe(
         "tests.policies.dm05.export_stand_in", ("tmp_path",), reads_task=True, options={"add_state": False}
     ),
+    "nat_vla": Recipe("tests.policies.nat_vla.export_stand_in", ("tmp_path",), seeded=True, reads_task=True),
     "xvla": Recipe("tests.policies.xvla.test_xvla_export", ("tmp_path",), reads_task=True),
 }
 # Usual camera sizes, which the policy's processor makes smaller or larger.
@@ -156,6 +157,8 @@ def test_the_exported_program_computes_what_the_policy_does(request, name, devic
             "--policy.inference_action_mode=continuous",
             id="molmoact2-discrete",
         ),
+        pytest.param("nat_vla", {"rtc_steps": 8}, "--policy.rtc_steps=0", id="nat_vla-rtc"),
+        pytest.param("nat_vla", {"dtype": torch.bfloat16}, "--policy.dtype=float32", id="nat_vla-bfloat16"),
     ],
 )
 def test_the_recipe_refuses_what_its_program_cannot_compute(request, name, change, error):

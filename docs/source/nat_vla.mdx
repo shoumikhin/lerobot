@@ -77,6 +77,12 @@ lerobot-rollout \
 
 or, with the asynchronous engine, `--inference.type=rtc --inference.rtc.execution_horizon=16` in place of `--policy.n_action_steps=16 --policy.rtc_steps=8`.
 
+## Export
+
+Export a fine-tuned NAT VLA with [`lerobot-export`](./export). The bundle runs only the task of the export. It returns a chunk once all of its tokens are generated, so it does not stream the actions, and it does not start a chunk from the tokens of the last one. A checkpoint with `rtc_steps` set needs `--policy.rtc_steps=0`.
+
+The export needs `--policy.dtype=float32`. In bfloat16, the default, rounding alone makes a compiled program pick other tokens than PyTorch. TensorRT's [TF32](./export#number-types) rounds much less and rarely changes a token. `--backend.tf32=false` turns it off.
+
 ## Another NAT tokenizer
 
 A new policy loads its tokenizer from `--policy.action_tokenizer`, a Hub repository or local folder holding a NAT tokenizer's `config.json` and `model.safetensors` (default [`ahad-j/nat-tokenizer-h32-l4-c6400`](https://huggingface.co/ahad-j/nat-tokenizer-h32-l4-c6400)). The policy takes its chunk length, token counts, streaming boundaries and number of action-token rows from that tokenizer and saves the tokenizer in its checkpoint. Set `--policy.chunk_size` to the tokenizer's time horizon and `--policy.n_action_steps` to it or less.
