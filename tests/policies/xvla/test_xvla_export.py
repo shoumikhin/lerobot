@@ -16,6 +16,7 @@
 
 import io
 
+import numpy as np
 import pytest
 import torch
 from torch import nn
@@ -23,9 +24,13 @@ from torch import nn
 pytest.importorskip("transformers")
 
 from lerobot.configs.types import FeatureType, PolicyFeature  # noqa: E402
+from lerobot.export import ActionChunkRecipe  # noqa: E402
+from lerobot.policies.factory import get_export_recipe_class, make_pre_post_processors  # noqa: E402
 from lerobot.policies.xvla.configuration_xvla import XVLAConfig  # noqa: E402
 from lerobot.policies.xvla.modeling_xvla import XVLAPolicy  # noqa: E402
 from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_LANGUAGE_TOKENS, OBS_STATE  # noqa: E402
+from tests.export.recipe_config import export_config  # noqa: E402
+from tests.export.tiny_smolvla import save_tokenizer  # noqa: E402
 
 TINY_FLORENCE = {
     "model_type": "florence2",
@@ -91,6 +96,15 @@ def tiny_policy() -> XVLAPolicy:
     return XVLAPolicy(config).eval()
 
 
+def make_recipe(tmp_path) -> ActionChunkRecipe:
+    """The recipe on a tiny X-VLA with the processors that training saves."""
+    save_tokenizer(tmp_path)
+    policy = tiny_policy()
+    policy.config.tokenizer_name, policy.config.tokenizer_max_length = str(tmp_path), 8
+    processors = make_pre_post_processors(policy.config)
+    return get_export_recipe_class(policy.config)(policy, *processors, export_config("pick up the cube"))
+
+
 @pytest.mark.parametrize("batch_size", [1, 2])
 @pytest.mark.parametrize("present_views", [1, 2, 3])
 def test_export_with_a_padding_view_has_fixed_shapes(batch_size, present_views):
@@ -129,3 +143,9 @@ def test_export_with_a_padding_view_has_fixed_shapes(batch_size, present_views):
         assert torch.equal(program.module()(ids, state, images, noise), expected)
     # Decomposed operators may round differently.
     torch.testing.assert_close(ep.run_decompositions().module()(ids, state, images, noise), expected)
+
+
+def test_the_export_recipe_takes_the_units_of_the_actions_from_the_loss(tmp_path):
+    """In units of a meter, the tolerance of a bfloat16 bundle would pass an arm that is 7 cm off."""
+    arm = [500**-0.5] * 3 + [10**-0.5] * 6 + [1.0]
+    np.testing.assert_allclose(make_recipe(tmp_path).test_case().action_scale, [*arm, *arm], rtol=1e-6)

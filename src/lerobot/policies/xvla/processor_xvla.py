@@ -256,12 +256,12 @@ class XVLAImageToFloatProcessorStep(ObservationProcessorStep):
             if key in observation and isinstance(observation[key], torch.Tensor):
                 tensor = observation[key]
 
-                min_val = tensor.min().item()
-                max_val = tensor.max().item()
-
-                if max_val <= 1.0:
+                # A program takes its images in [0, 1], and cannot branch on their values.
+                if torch.compiler.is_exporting() or tensor.max() <= 1.0:
                     observation[key] = tensor.float()  # ensure float dtype, but no division
                     continue
+                min_val = tensor.min().item()
+                max_val = tensor.max().item()
                 # Validate that values are in [0, 255] range if requested
                 if self.validate_range and (min_val < 0.0 or max_val > 255.0):
                     raise ValueError(
@@ -322,13 +322,11 @@ class XVLAImageNetNormalizeProcessorStep(ObservationProcessorStep):
             if key in observation and isinstance(observation[key], torch.Tensor):
                 tensor = observation[key]
 
-                # Validate that values are in [0, 1] range
-                min_val = tensor.min().item()
-                max_val = tensor.max().item()
-                if min_val < 0.0 or max_val > 1.0:
+                # Validate that values are in [0, 1] range, which a program cannot do
+                if not torch.compiler.is_exporting() and (tensor.min() < 0.0 or tensor.max() > 1.0):
                     raise ValueError(
                         f"Image '{key}' has values outside [0, 1] range: "
-                        f"min={min_val:.4f}, max={max_val:.4f}. "
+                        f"min={tensor.min():.4f}, max={tensor.max():.4f}. "
                         f"ImageNet normalization requires input values in [0, 1]."
                     )
 
