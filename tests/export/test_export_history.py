@@ -37,7 +37,7 @@ from lerobot.inference.sync import SyncInferenceEngine
 from lerobot.policies import make_pre_post_processors
 from lerobot.policies.common.export_history import HistoryChunkRecipe
 from lerobot.policies.factory import get_policy_class
-from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_STATE
+from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_IMAGE, OBS_STATE
 from lerobot.utils.import_utils import is_package_available
 from tests.export import (
     tiny_multi_task_dit,
@@ -161,6 +161,30 @@ def multi_task_dit_checkpoint(path, **sampler) -> None:
         _save(config, stats, path)
 
 
+def tdmpc_checkpoint(path, features: dict[str, PolicyFeature], **changes) -> None:
+    from lerobot.policies.tdmpc.configuration_tdmpc import TDMPCConfig
+
+    config = TDMPCConfig(
+        input_features=features,
+        output_features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(2,))},
+        image_encoder_hidden_dim=8,
+        state_encoder_hidden_dim=16,
+        latent_dim=8,
+        mlp_dim=16,
+        horizon=3,
+        cem_iterations=2,
+        n_gaussian_samples=16,
+        n_pi_samples=4,
+        n_elites=4,
+        # More than two, so the planner also draws which of them value the end of each trajectory.
+        q_ensemble_size=3,
+        device="cpu",
+        **changes,
+    )
+    stats = {ACTION: _min_max(2)}
+    _save(config, stats, path)
+
+
 def _save(config, stats, path) -> None:
     torch.manual_seed(0)
     policy = get_policy_class(config.type)(config)
@@ -169,6 +193,12 @@ def _save(config, stats, path) -> None:
         for name, parameter in policy.named_parameters():
             if "adaLN_modulation" in name:
                 torch.nn.init.normal_(parameter, std=0.1)
+    if config.type == "tdmpc":
+        # Untrained, the reward and value heads are zero, so every trajectory would score the same.
+        for head in [policy.model._reward, *policy.model._Qs]:
+            torch.nn.init.normal_(head[-1].weight)
+        # Near the limit of an action, so that the noise of its samples passes it.
+        torch.nn.init.constant_(policy.model._pi[-1].bias, 3.0)
     policy.save_pretrained(path)
     for processor in make_pre_post_processors(config, dataset_stats=stats):
         processor.save_pretrained(path)
@@ -201,6 +231,18 @@ DIFFUSERS = pytest.mark.skipif(not is_package_available("diffusers"), reason="di
 TRANSFORMERS = pytest.mark.skipif(
     not is_package_available("transformers"), reason="transformers not installed"
 )
+# TD-MPC's image encoder needs a square image.
+TDMPC_CAMERA = {
+    OBS_IMAGE: PolicyFeature(type=FeatureType.VISUAL, shape=(3, 64, 64)),
+    OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(3,)),
+}
+TDMPC_KEYPOINTS = {
+    OBS_ENV_STATE: PolicyFeature(type=FeatureType.ENV, shape=(4,)),
+    OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(3,)),
+}
+# Mid-chunk, so the reset drops the queued actions, and with MPC the bundle and the policy both plan again
+# from nothing.
+TDMPC_RESET = 13
 # One checkpoint of a policy also runs on ExecuTorch, for Diffusion Policy in test_export_backends.py.
 CHECKPOINTS = {
     "vqbet": Checkpoint(vqbet_checkpoint),
@@ -227,6 +269,22 @@ CHECKPOINTS = {
         lambda path: multi_task_dit_checkpoint(path, objective="flow_matching", num_integration_steps=5),
         tiny=tiny_multi_task_dit.use_tiny_clip,
         marks=(DIFFUSERS, TRANSFORMERS),
+    ),
+    # The defaults: the first action of each plan, repeated.
+    "tdmpc_repeats": Checkpoint(
+        lambda path: tdmpc_checkpoint(path, TDMPC_CAMERA),
+        ("torch_test", "executorch_xnnpack", *GPU_BACKENDS),
+        reset_at=TDMPC_RESET,
+    ),
+    "tdmpc_steps": Checkpoint(
+        lambda path: tdmpc_checkpoint(path, TDMPC_KEYPOINTS, n_action_repeats=1, n_action_steps=2),
+        ("torch_test",),
+        reset_at=TDMPC_RESET,
+    ),
+    "tdmpc_policy_only": Checkpoint(
+        lambda path: tdmpc_checkpoint(path, TDMPC_CAMERA, use_mpc=False),
+        ("torch_test",),
+        reset_at=TDMPC_RESET,
     ),
 }
 
@@ -383,6 +441,21 @@ def test_the_diffusion_encoder_of_a_policy_without_cameras_holds_no_weights():
     assert not list(_GlobalConditioning(DiffusionPolicy(config)).parameters())
 
 
+@pytest.mark.parametrize(
+    ("use_mpc", "held"),
+    [
+        (True, {"model___encoder", "model___pi", "model___dynamics", "model___reward", "model___Qs"}),
+        (False, {"model___encoder", "model___pi"}),
+    ],
+)
+def test_the_tdmpc_program_holds_only_the_weights_it_runs(tmp_path, use_mpc, held):
+    from lerobot.policies.tdmpc.export_tdmpc import _TDMPCChunk
+
+    tdmpc_checkpoint(tmp_path, TDMPC_CAMERA, use_mpc=use_mpc)
+    chunk = _TDMPCChunk(get_policy_class("tdmpc").from_pretrained(tmp_path), None, None, 1, [])
+    assert {name.split(".")[1] for name, _ in chunk.named_parameters()} == held
+
+
 def test_the_action_scale_is_measured_at_the_width_the_policy_predicts(tmp_path):
     from lerobot.policies.vqbet.export_vqbet import VQBeTExportRecipe
     from lerobot.policies.vqbet.modeling_vqbet import VQBeTPolicy
@@ -424,6 +497,24 @@ def test_a_policy_whose_select_action_plays_other_actions_than_its_chunks_is_ref
         VQBeTPolicy, "select_action", lambda self, batch: select(self, batch).clamp(-0.1, 0.1)
     )
     with pytest.raises(ValueError, match="select_action, which lerobot-rollout calls"):
+        export_in_this_process(tmp_path / "ckpt", tmp_path / "b")
+
+
+@pytest.mark.parametrize("policy", ["vqbet", "tdmpc"])
+def test_a_policy_whose_actions_are_not_finite_is_refused(tmp_path, monkeypatch, policy):
+    if policy == "vqbet":
+        vqbet_checkpoint(tmp_path / "ckpt")
+        reference = HistoryChunkRecipe._reference
+        monkeypatch.setattr(
+            HistoryChunkRecipe, "_reference", lambda self, *args: reference(self, *args) * np.nan
+        )
+    else:
+        from lerobot.policies.tdmpc.modeling_tdmpc import TDMPCPolicy
+
+        tdmpc_checkpoint(tmp_path / "ckpt", TDMPC_CAMERA, use_mpc=False)
+        select = TDMPCPolicy.select_action
+        monkeypatch.setattr(TDMPCPolicy, "select_action", lambda self, batch: select(self, batch) * np.nan)
+    with pytest.raises(ValueError, match="computes actions that are not finite"):
         export_in_this_process(tmp_path / "ckpt", tmp_path / "b")
 
 
