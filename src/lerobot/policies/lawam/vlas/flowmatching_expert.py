@@ -54,7 +54,7 @@ def build_time_grid(
     device = hz.device
     bsz = hz.shape[0]
     hz_f = hz.to(device=device, dtype=torch.float32)
-    if torch.any(hz_f <= 0):
+    if not torch.compiler.is_exporting() and torch.any(hz_f <= 0):
         bad_idx = int(torch.nonzero(hz_f <= 0, as_tuple=False)[0].item())
         raise ValueError(f"`hz` must be > 0 for all samples, got hz[{bad_idx}]={float(hz_f[bad_idx])}.")
 

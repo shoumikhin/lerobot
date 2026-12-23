@@ -289,7 +289,10 @@ class LaWAMPolicy(PreTrainedPolicy):
         When it is None, it is drawn with `torch.randn`.
         """
         self.eval()
-        output = self.model.predict_action(batch, noise=noise)
+        return self._action_chunk(self.model.predict_action(batch, noise=noise))
+
+    def _action_chunk(self, output: Tensor | dict[str, Tensor]) -> Tensor:
+        """The `[B, action_horizon, action_dim]` normalized chunk LeRobot plays, from LaWAM's inference output."""
         actions = output.get("normalized_actions") if isinstance(output, dict) else output
         if actions is None:
             raise KeyError("LaWAM inference output is missing normalized actions.")

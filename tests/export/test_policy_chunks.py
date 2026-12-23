@@ -32,7 +32,9 @@ from lerobot.bundle.manifest import Bundle  # noqa: E402
 from lerobot.configs import PreTrainedConfig  # noqa: E402
 from lerobot.policies import make_pre_post_processors  # noqa: E402
 from lerobot.policies.factory import get_policy_class  # noqa: E402
+from lerobot.utils.import_utils import is_package_available  # noqa: E402
 from tests.export import (  # noqa: E402
+    tiny_lawam,
     tiny_pi0,
     tiny_pi05,
     tiny_smolvla,
@@ -40,6 +42,7 @@ from tests.export import (  # noqa: E402
 from tests.export.torch_backend import export_in_this_process, play_beside_policy  # noqa: E402
 
 TASK = "pick up the cube"
+DIFFUSERS = pytest.mark.skipif(not is_package_available("diffusers"), reason="diffusers not installed")
 
 
 @dataclass
@@ -77,6 +80,14 @@ def save_pi0(folder: Path, patch: pytest.MonkeyPatch) -> Path:
 def save_smolvla(folder: Path, patch: pytest.MonkeyPatch) -> Path:
     tiny_smolvla.save_checkpoint(folder / "checkpoint", patch)
     return folder / "checkpoint"
+
+
+def save_lawam(use_state: bool) -> Callable[[Path, pytest.MonkeyPatch], Path]:
+    def save(folder: Path, patch: pytest.MonkeyPatch) -> Path:
+        tiny_lawam.save_checkpoint(folder / "checkpoint", patch, use_state=use_state)
+        return folder / "checkpoint"
+
+    return save
 
 
 def programs_hold_only_their_weights(
@@ -169,6 +180,32 @@ PI0 = Chain(
     tiny=tiny_pi0.use_tiny_pi0,
     check=pi0_programs_hold_only_their_weights,
 )
+LAWAM_BACKEND = "model.policy_backend"
+LAWAM_TEXT = f"{LAWAM_BACKEND}.vlm.model.language_model"
+# The text embedding table stays out of the embed program of LaWAM, which holds the prompt's embeddings.
+LAWAM = Chain(
+    save_lawam(use_state=True),
+    tasks=(TASK,),
+    programs=["actions", "embed", "image_features", "language_model_0", "language_model_1"],
+    # The actions of this random tiny LaWAM hardly follow their images and prompt.
+    args=("--tolerance=1e-6",),
+    tiny=tiny_lawam.use_tiny_lawam,
+    lora=["proj_out_1"],
+    check=programs_hold_only_their_weights(
+        {
+            "embed": (f"{LAWAM_BACKEND}.vlm.model.visual",),
+            "language_model_0": tuple(f"{LAWAM_TEXT}.layers.{i}" for i in range(6)),
+            "language_model_1": (
+                f"{LAWAM_TEXT}.layers.6",
+                f"{LAWAM_TEXT}.norm",
+                f"{LAWAM_BACKEND}.vlm_to_lam",
+            ),
+            "image_features": (f"{LAWAM_BACKEND}.lam.vision_encoder",),
+            "actions": (f"{LAWAM_BACKEND}.lam.decoder", f"{LAWAM_BACKEND}.flow"),
+        }
+    ),
+    marks=(DIFFUSERS,),
+)
 CHAINS = {
     "pi05_absolute": PI05,
     "pi05_relative": replace(PI05, save=save_pi05(relative_actions=True), lora=None),
@@ -180,6 +217,8 @@ CHAINS = {
         tiny=tiny_smolvla.use_tiny_smolvla,
         check=smolvla_programs_hold_only_their_weights,
     ),
+    "lawam": LAWAM,
+    "lawam_no_state": replace(LAWAM, save=save_lawam(use_state=False), lora=None),
 }
 
 
