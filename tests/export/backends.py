@@ -98,9 +98,12 @@ INSTALLED = (
 needs_executorch = pytest.mark.skipif(
     not EXECUTORCH, reason=f"needs ExecuTorch 1.6 and PyTorch 2.15 ({INSTALLED})"
 )
+needs_executorch_cuda = pytest.mark.skipif(
+    not EXECUTORCH_CUDA, reason=f"needs a CUDA GPU, ExecuTorch 1.6 built with CUDA and Triton ({INSTALLED})"
+)
 needs_executorch_tensorrt = pytest.mark.skipif(
     not EXECUTORCH_TENSORRT,
     reason="needs a CUDA GPU, ExecuTorch 1.6 built with CUDA, Triton, Torch-TensorRT and "
     f"torch-tensorrt-executorch-runtime ({INSTALLED})",
 )
-GPU_BACKENDS = ("executorch_tensorrt",)
+GPU_BACKENDS = ("executorch_cuda", "executorch_tensorrt")

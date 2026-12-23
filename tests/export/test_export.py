@@ -67,10 +67,11 @@ from lerobot.policies.factory import get_export_recipe_class
 from lerobot.scripts import lerobot_export
 from lerobot.scripts.lerobot_export import export
 from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_STATE
-from tests.export import checked_recipe, first_runs_recipe
+from tests.export import checked_recipe, first_runs_recipe, noise_recipe
 from tests.export.backends import (
     GPU_BACKENDS,
     needs_executorch,
+    needs_executorch_cuda,
     needs_executorch_tensorrt,
 )
 from tests.export.plugins import use_plugins
@@ -1387,6 +1388,46 @@ def test_export_names_the_signal_that_killed_the_check(checkpoint, tmp_path):
         )
 
 
+@needs_executorch_cuda
+def test_a_gpu_bundle_draws_its_noise_on_the_gpu(checkpoint, tmp_path, monkeypatch):
+    """ACT exported to start from a noise: each chunk copies only the robot's frame to the GPU, and only the
+    actions back."""
+    from executorch.runtime import ExecuTorchResult
+
+    from lerobot.bundle.executorch import ExecuTorchProgram
+
+    monkeypatch.setitem(sys.modules, ACT_RECIPE, noise_recipe)
+    bundle = export_in_this_process(checkpoint, tmp_path / "b", backend="executorch_cuda")
+    assert bundle.manifest.runs[0] == ProgramRun(NOISE, [], [NOISE])
+    # Every copy between the host and the GPU, also one that passes a program's output to the next program.
+    copies = []
+    to_gpu, to_host = ExecuTorchResult.from_host, ExecuTorchResult.to_host
+    monkeypatch.setattr(
+        ExecuTorchResult,
+        "from_host",
+        lambda value, device: copies.append(("to GPU", value.shape)) or to_gpu(value, device),
+    )
+    monkeypatch.setattr(
+        ExecuTorchResult,
+        "to_host",
+        lambda value: copies.append(("to host", tuple(value.shape))) or to_host(value),
+    )
+    engine = BundleEngine(bundle)
+    loaded = len(copies)
+    first = np.stack([engine.get_action(robot_frame()) for _ in range(3)])
+    second = np.stack([engine.get_action(robot_frame()) for _ in range(3)])
+    assert not np.array_equal(first, second)
+    assert copies[loaded:] == [("to GPU", (32, 32, 3)), ("to GPU", (3,)), ("to host", (3, 3))] * 2
+    # The policy samples from a standard normal, so the noise program must too.
+    files = bundle.manifest.programs[NOISE]
+    noise = ExecuTorchProgram(
+        bundle.path / files.file, None if files.data is None else bundle.path / files.data
+    )
+    count = 4000 // int(np.prod(bundle.manifest.noise_shape)) + 1
+    draws = np.concatenate([noise.to_numpy(noise()[0]).ravel() for _ in range(count)])
+    assert abs(draws.mean()) < 0.1 and abs(draws.std() - 1) < 0.1
+
+
 @needs_executorch
 def test_the_compiled_noise_program_draws_another_noise_each_run(tmp_path):
     """A compiler that folded the draw into a constant would play one noise forever."""
@@ -1582,6 +1623,7 @@ def test_export_writes_a_bundle_that_plays_like_pytorch_without_importing_torch(
     [
         "torch_test",
         pytest.param("executorch_xnnpack", marks=needs_executorch),
+        pytest.param("executorch_cuda", marks=needs_executorch_cuda),
         pytest.param("executorch_tensorrt", marks=needs_executorch_tensorrt),
     ],
 )
