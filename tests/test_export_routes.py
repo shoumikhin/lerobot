@@ -14,6 +14,7 @@
 
 """The route scripts: each compiles a part with its compiler, the same way for every policy."""
 
+import json
 import runpy
 import sys
 from pathlib import Path
@@ -306,6 +307,36 @@ def test_one_program_export_loads_a_policy_fine_tuned_with_frozen_parts(one_prog
     load = one_program()["mapped_checkpoint_modules"](low_mem)
     policy = load(Policy, str(model_file), SimpleNamespace(), ["mapped"])
     assert policy.frozen is None and not policy.mapped.weight.is_meta and not policy.training
+
+
+def test_one_program_export_maps_the_weight_the_loader_loads(one_program, tmp_path, monkeypatch):
+    """When two keys of a checkpoint fill one weight, as lm_head and a stored embedding do, the export maps the one
+    `load_checkpoint_modules` loads, in whatever order the file's header lists them."""
+    pytest.importorskip("transformers")
+    from safetensors.torch import load_file
+
+    from lerobot.policies.common.openpi_checkpoint import load_checkpoint_modules
+    from lerobot.policies.pi05 import PI05Config, PI05Policy, modeling_pi05
+    from tests.policies.pi0_pi05.utils.meta_load import EMBED_TOKENS, save_checkpoint, use_tiny_backbone
+
+    def store_another_embedding(weights):
+        lm_head = weights["paligemma_with_expert.paligemma.lm_head.weight"]
+        weights[EMBED_TOKENS.removeprefix("model.")] = lm_head + 1
+
+    use_tiny_backbone(monkeypatch, modeling_pi05)
+    config = PI05Config(device="cpu", image_resolution=(28, 28))
+    checkpoint = save_checkpoint(PI05Policy, config, tmp_path / "checkpoint", edit=store_another_embedding)
+    model_file = checkpoint / "model.safetensors"
+    file = model_file.read_bytes()
+    size = int.from_bytes(file[:8], "little")
+    header = dict(reversed(json.loads(file[8 : 8 + size]).items()))
+    header = json.dumps(header, separators=(",", ":")).ljust(size).encode()
+    model_file.write_bytes(file[:8] + header + file[8 + size :])
+
+    embedding = EMBED_TOKENS.removesuffix(".weight")
+    policy = load_checkpoint_modules(PI05Policy, str(model_file), config, [embedding])
+    key = one_program()["checkpoint_keys"](policy, str(model_file))[EMBED_TOKENS]
+    assert torch.equal(load_file(model_file)[key], policy.get_parameter(EMBED_TOKENS))
 
 
 def test_usage_examples_print_one_option_per_line():

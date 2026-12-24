@@ -33,7 +33,6 @@ import contextlib
 import importlib
 import inspect
 import json
-import struct
 import subprocess
 import sys
 
@@ -44,6 +43,7 @@ from common import TENSORRT_OPTIONS, Part, device, make_output_dir, parse_args
 from executorch.exir import ExecutorchBackendConfig
 from executorch.exir.passes.memory_planning_pass import MemoryPlanningPass
 from executorch.exir.passes.propagate_device_pass import PropagateDeviceConfig
+from safetensors import safe_open
 from torch import nn
 from torch._higher_order_ops.scan import scan
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
@@ -160,15 +160,13 @@ def exported_program(module: nn.Module, inputs: tuple, options: dict) -> torch.e
 
 def checkpoint_keys(policy: nn.Module, model_file: str) -> dict[str, str]:
     """Each policy tensor's key in the checkpoint, as the policy renames the keys when it loads one."""
-    with open(model_file, "rb") as file:
-        (size,) = struct.unpack("<Q", file.read(8))
-        header = json.loads(file.read(size))
-    header.pop("__metadata__", None)
     keys = {}
-    for key, entry in header.items():
-        stub = {key: torch.empty(entry["shape"], device="meta")}
-        for name in policy._fix_pytorch_state_dict_keys(stub, policy.config):
-            keys[name if name.startswith("model.") else f"model.{name}"] = key
+    with safe_open(model_file, framework="pt", device="cpu") as checkpoint:
+        # In load_checkpoint_modules' order, so that when two keys fill one weight, the same one is kept.
+        for key in checkpoint.offset_keys() if hasattr(checkpoint, "offset_keys") else checkpoint.keys():
+            stub = {key: torch.empty(0, device="meta")}
+            for name in policy._fix_pytorch_state_dict_keys(stub, policy.config):
+                keys[name if name.startswith("model.") else f"model.{name}"] = key
     return keys
 
 
