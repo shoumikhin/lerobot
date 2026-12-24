@@ -584,6 +584,8 @@ def test_pi05_one_program_reproduces_the_policy(recipes, tmp_path, monkeypatch, 
     exporter = pi05.Exporter(
         Namespace(
             policy_path=str(checkpoint),
+            output_dir=tmp_path,
+            tolerance=1e-4,
             task=task,
             cameras=None,
             max_task_tokens=None,
@@ -603,6 +605,11 @@ def test_pi05_one_program_reproduces_the_policy(recipes, tmp_path, monkeypatch, 
         expected = policy.predict_action_chunk(batch, noise=exporter.noise[None])
         expected = postprocessor(expected[:, : config.n_action_steps])[0]
     torch.testing.assert_close(actions, expected, rtol=0, atol=1e-4)
+
+    # Its folder names no denoising steps, so the rollout's engine runs the one program and its test case passes.
+    inputs = [*parts["embed"].input_names, "noise"]
+    exporter.write({"policy": {"file": "policy.pte", "inputs": inputs, "outputs": ["action"]}})
+    ExportInferenceEngine(tmp_path, task, programs={"policy": Replay(chunk)})
 
 
 @require_hf_token

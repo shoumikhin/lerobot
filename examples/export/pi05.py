@@ -563,8 +563,8 @@ class Exporter:
             self.noise,
             self.expected_actions,
             programs,
-            steps=["step"],
-            timesteps=self.timesteps,
+            steps=[name for name in programs if name == "step"],
+            timesteps=self.timesteps if "step" in programs else [],
             prompt=self.prompt,
             optional_cameras=self.cameras,
         )

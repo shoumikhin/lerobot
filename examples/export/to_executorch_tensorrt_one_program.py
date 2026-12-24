@@ -32,7 +32,6 @@ import argparse
 import contextlib
 import importlib
 import inspect
-import json
 import subprocess
 import sys
 
@@ -49,7 +48,7 @@ from torch._higher_order_ops.scan import scan
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.export.passes import move_to_device_pass
 
-from lerobot.inference.export.engine import EXPORT_INFO, NOISE
+from lerobot.inference.export.engine import NOISE
 from lerobot.policies.common.openpi_checkpoint import _drop_unloaded
 from lerobot.policies.pretrained import _parameters_on_meta
 from lerobot.utils.constants import OBS_STATE
@@ -341,11 +340,6 @@ def main() -> None:
         )
         del program, chunk
         exporter.write({"policy": {"file": PROGRAM, "inputs": list(inputs), "outputs": outputs}})
-    # The program runs the denoising steps itself.
-    info = json.loads((args.output_dir / EXPORT_INFO).read_text())
-    info.pop("steps", None)
-    info.pop("timesteps", None)
-    (args.output_dir / EXPORT_INFO).write_text(json.dumps(info, indent=2) + "\n")
 
 
 if __name__ == "__main__":
