@@ -16,6 +16,7 @@
 
 import json
 import runpy
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -276,6 +277,20 @@ def test_one_program_export_names_the_missing_changes_before_building(one_progra
         main()
     assert f"{PULL}5005" not in str(stop.value) and f"{PULL}5133" not in str(stop.value)
     assert not args.output_dir.exists()
+
+
+def test_one_program_export_compiles_in_its_own_process_then_checks_the_folder(
+    one_program, monkeypatch, tmp_path
+):
+    """Like every route, it fails at export time, not first on the robot, when its program misses the test case."""
+    main = one_program()["main"]
+    args = SimpleNamespace(compile=False, output_dir=tmp_path / "folder", max_partition_size_mib=768)
+    events = []
+    monkeypatch.setitem(main.__globals__, "parse_args", lambda *_: (args, SimpleNamespace(__name__="pi05")))
+    monkeypatch.setitem(main.__globals__, "check_folder", events.append)
+    monkeypatch.setattr(subprocess, "run", lambda command, check: events.append(command[-1]))
+    main()
+    assert events == ["--compile", tmp_path / "folder"]
 
 
 def test_one_program_export_loads_a_policy_fine_tuned_with_frozen_parts(one_program, tmp_path):

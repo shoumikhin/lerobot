@@ -19,14 +19,17 @@ recipe's parts, the folder it writes and the rollout engine's startup check, wit
 """
 
 import importlib
+import runpy
 import sys
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 import torch
+from packaging.version import Version
 
 from lerobot.configs.types import FeatureType, PolicyFeature
 from lerobot.inference.export import ExportInferenceEngine, engine as export_engine
@@ -419,7 +422,12 @@ def test_generic_recipe_refuses_a_policy_that_draws_its_own_random_numbers(recip
 
 
 def pi05_checkpoint(
-    path, monkeypatch, dtype=torch.float32, cameras=("observation.images.base_0_rgb",), empty_cameras=0
+    path,
+    monkeypatch,
+    dtype=torch.float32,
+    cameras=("observation.images.base_0_rgb",),
+    empty_cameras=0,
+    relative_actions=False,
 ):
     """A pi0.5 checkpoint with a four-layer Gemma, so the chain splits its language model into two groups."""
     from lerobot.policies.factory import make_pre_post_processors
@@ -438,6 +446,7 @@ def pi05_checkpoint(
         num_inference_steps=2,
         tokenizer_max_length=48,
         empty_cameras=empty_cameras,
+        use_relative_actions=relative_actions,
         input_features={
             **{name: PolicyFeature(type=FeatureType.VISUAL, shape=(3, 28, 28)) for name in cameras},
             "observation.state": PolicyFeature(type=FeatureType.STATE, shape=(3,)),
@@ -517,6 +526,83 @@ def test_pi05_chain_reproduces_the_policy_for_any_task(
     np.testing.assert_allclose(actions, policy_actions(other, noise), rtol=0, atol=1e-4)
     # The task changes the actions, so the comparison above would catch a program that ignores it.
     assert not np.allclose(policy_actions(task, noise), policy_actions(other, noise), atol=1e-3)
+
+
+@require_hf_token
+@pytest.mark.parametrize("relative_actions", [False, True])
+def test_pi05_one_program_reproduces_the_policy(recipes, tmp_path, monkeypatch, relative_actions):
+    """The one-program export's module, its weights mapped from the checkpoint, computes what
+    `PI05Policy.predict_action_chunk` computes, from the same frame and noise."""
+    pytest.importorskip("transformers")
+    from safetensors import safe_open
+    from safetensors.torch import load_file, save_file
+
+    from lerobot.policies.factory import make_pre_post_processors
+    from lerobot.policies.pi05 import PI05Policy
+    from lerobot.policies.utils import prepare_observation_for_inference
+
+    torch.manual_seed(0)
+    checkpoint, config = pi05_checkpoint(
+        tmp_path / "checkpoint", monkeypatch, relative_actions=relative_actions
+    )
+    # A new policy's norms ignore the time (their projections start at zero), so give them some to read.
+    weights = load_file(checkpoint / "model.safetensors")
+    for name in weights:
+        if name.endswith("norm.dense.weight"):
+            torch.nn.init.normal_(weights[name], std=0.1)
+    save_file(weights, checkpoint / "model.safetensors")
+
+    def map_weights(module, model_file, checkpoint_key):
+        with safe_open(model_file, framework="pt") as file:
+            weights = {name: file.get_tensor(checkpoint_key(name)) for name in module.state_dict()}
+        module.load_state_dict(weights, assign=True)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    for module in (
+        "torch_tensorrt",
+        "executorch.exir",
+        "executorch.exir.passes.memory_planning_pass",
+        "executorch.exir.passes.propagate_device_pass",
+    ):
+        monkeypatch.setitem(sys.modules, module, MagicMock())
+    script = runpy.run_path(str(EXAMPLES / "to_executorch_tensorrt_one_program.py"))
+    load = script["mapped_checkpoint_modules"](SimpleNamespace(map_weights=map_weights))
+    # Here the weights stay where they are mapped: there is no GPU to copy them to.
+    monkeypatch.setitem(load.__globals__, "on_gpu_while_running", lambda policy: None)
+    if Version(torch.__version__) < Version("2.13"):
+
+        def loop(step, carry, xs):
+            for x in xs:
+                carry, _ = step(carry, x)
+            return carry, ()
+
+        # Older PyTorch can't scan a step that sets an attribute, so there the steps run in a loop.
+        monkeypatch.setitem(load.__globals__, "scan", loop)
+    pi05 = importlib.import_module("pi05")
+    monkeypatch.setattr(pi05, "load_checkpoint_modules", load)
+    task = "pick up the cube"
+    exporter = pi05.Exporter(
+        Namespace(
+            policy_path=str(checkpoint),
+            task=task,
+            cameras=None,
+            max_task_tokens=None,
+            route="executorch_tensorrt",
+        )
+    )
+    parts = {part.name: part for part in exporter.parts()}
+    chunk = script["PI05Chunk"](parts, exporter.timesteps)
+
+    policy = PI05Policy.from_pretrained(checkpoint, config=config).eval()
+    preprocessor, postprocessor = make_pre_post_processors(config, pretrained_path=str(checkpoint))
+    with torch.no_grad():
+        actions = chunk(*parts["embed"].inputs, exporter.noise)
+        batch = preprocessor(
+            prepare_observation_for_inference(dict(exporter.frame), torch.device("cpu"), task)
+        )
+        expected = policy.predict_action_chunk(batch, noise=exporter.noise[None])
+        expected = postprocessor(expected[:, : config.n_action_steps])[0]
+    torch.testing.assert_close(actions, expected, rtol=0, atol=1e-4)
 
 
 @require_hf_token
@@ -736,36 +822,27 @@ def test_pi05_step_holds_the_schedule_modulation_instead_of_the_time_mlp(recipes
             torch.testing.assert_close(step(prefix_pad_masks, *cache, x_t, time), expected)
 
 
-@require_hf_token
-def test_pi05_step_builds_its_time_tables_on_the_device_it_runs_on(recipes, tmp_path, monkeypatch):
+def test_pi05_step_builds_its_time_tables_on_the_device_it_runs_on(recipes, monkeypatch):
     """With the policy's weights in host memory, as the one-program export maps them, the step still builds its
     time tables on the device it runs on. The meta device stands in for the GPU."""
     pytest.importorskip("transformers")
+    from lerobot.policies.pi05 import PI05Config, PI05Policy, modeling_pi05
     from lerobot.policies.pi_gemma import PiGemmaRMSNorm
 
-    checkpoint, _ = pi05_checkpoint(tmp_path / "checkpoint", monkeypatch)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    use_four_layer_gemma(monkeypatch, modeling_pi05)
+    policy = PI05Policy(PI05Config(device="cpu", image_resolution=(28, 28))).model
     pi05 = importlib.import_module("pi05")
-    exporter = pi05.Exporter(
-        Namespace(
-            policy_path=str(checkpoint),
-            task="pick up the cube",
-            cameras=None,
-            max_task_tokens=None,
-            route="executorch_tensorrt",
-        )
-    )
-    policy = exporter.load_modules(*pi05.STEP_MODULES).model
+    timesteps = [1.0, 0.5]
     embed_suffix = policy.embed_suffix
 
-    def embed_suffix_on_the_host(x_t, timesteps):
+    def embed_suffix_on_the_host(x_t, _):
         # The weights compute where they are, and the step's device gets the results.
-        outputs = embed_suffix(torch.zeros(x_t.shape, dtype=x_t.dtype), torch.tensor(exporter.timesteps))
+        outputs = embed_suffix(torch.zeros(x_t.shape, dtype=x_t.dtype), torch.tensor(timesteps))
         return tuple(t.to("meta") if isinstance(t, torch.Tensor) else t for t in outputs)
 
     monkeypatch.setattr(policy, "embed_suffix", embed_suffix_on_the_host)
     monkeypatch.setattr(pi05, "device", lambda: torch.device("meta"))
-    step = pi05.PI05Step(policy, exporter.dt, exporter.timesteps)
+    step = pi05.PI05Step(policy, -0.5, timesteps)
     tables = [m.dense.weight for m in step.modules() if isinstance(m, PiGemmaRMSNorm) and m.dense is not None]
     assert tables and all(table.is_meta for table in tables)
 
