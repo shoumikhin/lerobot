@@ -3944,7 +3944,7 @@ requires-dist = [
     { name = "termcolor", specifier = ">=2.4.0,<4.0.0" },
     { name = "timm", marker = "extra == 'timm-dep'", specifier = ">=1.0.0,<1.1.0" },
     { name = "tokenizers", marker = "extra == 'export'", specifier = ">=0.22.0,<1.0.0" },
-    { name = "torch", marker = "sys_platform != 'darwin'", specifier = ">=2.7,<2.16.0" },
+    { name = "torch", marker = "sys_platform != 'darwin'", specifier = ">=2.7,<2.17.0" },
     { name = "torch", marker = "sys_platform == 'darwin'", specifier = ">=2.7,<2.12.0" },
     { name = "torchcodec", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'dataset'", specifier = ">=0.3.0,<0.12.0" },
     { name = "torchcodec", marker = "(platform_machine == 'AMD64' and sys_platform == 'linux' and extra == 'dataset') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'dataset')", specifier = ">=0.3.0,<0.14.0", index = "https://download.pytorch.org/whl/cpu" },
