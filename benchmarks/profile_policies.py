@@ -189,17 +189,6 @@ def prepare_policy_config(cfg: ProfileConfig, dataset: Any) -> None:
         )
         cfg.policy.florence_config = json.loads(Path(architecture).read_text())["florence_config"]
     if (
-        cfg.policy.type == "pi0_fast"
-        and cfg.policy.pretrained_path
-        and not Path(cfg.policy.pretrained_path).is_dir()
-    ):
-        # Fail before allocation if the checkpoint is unavailable; the legacy loader can fall back silently.
-        weights = hf_hub_download(
-            str(cfg.policy.pretrained_path), "model.safetensors", revision=cfg.policy.pretrained_revision
-        )
-        # The legacy loader does not forward revision consistently. Pin the local snapshot exactly.
-        cfg.policy.pretrained_path = Path(weights).parent
-    if (
         cfg.policy.type == "flux3"
         and not cfg.policy.pretrained_path
         and cfg.policy.normalization_stats is None
