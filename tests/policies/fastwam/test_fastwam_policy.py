@@ -278,7 +278,7 @@ def test_forward_masks_padded_video_frames_with_the_camera_padding(monkeypatch):
         "observation.images.image": torch.zeros(2, 5, 3, 16, 16),
         "observation.images.wrist": torch.zeros(2, 5, 3, 16, 16),
         "pad.time.observation.images.image": is_pad,
-        "pad.time.observation.images.wrist": is_pad,
+        "pad.time.observation.images.side": ~is_pad,  # not a camera of the config
         OBS_STATE: torch.zeros(2, 2),
         ACTION: torch.zeros(2, 4, 3),
         "context": torch.zeros(2, 5, 4096),
@@ -436,7 +436,7 @@ def test_policy_forward_and_predict_action_adapt_lerobot_batches(monkeypatch):
     policy.predict_action_chunk(
         {
             "observation.images.image": torch.stack([torch.zeros(3, 16, 16), torch.ones(3, 16, 16)]),
-            OBS_STATE: torch.tensor([[0.0, 1.0], [2.0, 3.0]]),
+            "proprio": torch.tensor([[0.0, 1.0], [2.0, 3.0]]),  # in place of the state
             "task": ["task 0", "task 1"],
         }
     )
@@ -572,6 +572,40 @@ def test_cached_inference_paths_support_fullgraph_compile():
     assert len(video_cache) == 1
     assert output.shape == (1, 2, 3)
     torch.testing.assert_close(output, expected)
+
+
+@pytest.mark.parametrize(("proprio_dim", "missing"), [(None, "observation.images.wrist"), (6, OBS_STATE)])
+def test_inference_reads_the_cameras_and_the_state_of_the_config(monkeypatch, proprio_dim, missing):
+    class RecordingCore(FakeFastWAMCore):
+        def infer_action(self, **kwargs):
+            self.inputs = kwargs
+            return super().infer_action(**kwargs)
+
+    monkeypatch.setattr(FastWAMPolicy, "_build_core_model", lambda self, config: RecordingCore())
+    camera = PolicyFeature(type=FeatureType.VISUAL, shape=(3, 16, 16))
+    cameras = {"observation.images.wrist": 0.75, "observation.images.top": 0.25}
+    state = PolicyFeature(type=FeatureType.STATE, shape=(6,))
+    config = FastWAMConfig(
+        action_dim=3,
+        proprio_dim=proprio_dim,
+        image_size=(16, 32),
+        input_features=dict.fromkeys(cameras, camera) | {OBS_STATE: state},
+        base_model_id=None,
+    )
+    policy = FastWAMPolicy(config)
+    # A robot always sends its state, and can have a camera that the policy does not use.
+    batch = {name: torch.full((1, 3, 48, 64), color) for name, color in cameras.items()}
+    batch |= {"observation.images.side": torch.ones(1, 3, 48, 64), OBS_STATE: torch.ones(1, 6), "task": "go"}
+
+    policy.predict_action_chunk(batch)
+
+    # The cameras side by side, sorted by name.
+    image = torch.cat([torch.full((1, 3, 16, 16), color) for color in (0.25, 0.75)], dim=-1)
+    torch.testing.assert_close(policy.model.inputs["input_image"], image)
+    assert (policy.model.inputs["proprio"] is None) == (proprio_dim is None)
+    del batch[missing]
+    with pytest.raises(KeyError, match=missing):
+        policy.predict_action_chunk(batch)
 
 
 class CoreWithFrozenComponents(FakeFastWAMCore):
