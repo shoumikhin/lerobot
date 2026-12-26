@@ -106,6 +106,8 @@ lerobot-rollout \
   --policy.path=your-org/fastwam-real-robot
 ```
 
+To predict in a background thread, add `--inference.type=rtc --inference.rtc.enabled=false --inference.queue_threshold=0 --policy.n_action_steps=32`. The training command above saves `n_action_steps=10`, and with the default threshold the arm repeats 31 of the 32 steps each time. Each new chunk sends the arm back, in one step, to where it was when the prediction began. By default, [remote inference](./remote_inference) skips the steps already made. The run stops if the actions run out and no new chunk comes in time, or if an action comes from a camera frame over 5 seconds old (see [Policy Deployment](./inference#inference-backends)).
+
 ## Configuration Notes
 
 ### Image Features
@@ -139,7 +141,7 @@ The frozen UMT5-XXL text encoder takes about 11 GB. `policy.text_encoder_device=
 
 ### Wan Components
 
-FastWAM loads the Wan VAE, video DiT, text encoder, and tokenizer from the configured Wan model directory or Hugging Face Hub model id. LeRobot-format FastWAM checkpoints saved by `save_pretrained` also copy the local Wan component files needed by `from_pretrained`. Checkpoint weights are staged on CPU before being copied into the model on `policy.device`, so loading does not need a second full copy of the weights on the accelerator.
+FastWAM loads the Wan VAE, video DiT, text encoder, and tokenizer from the configured Wan model directory or Hugging Face Hub model id. Checkpoint weights are staged on CPU before being copied into the model on `policy.device`, so loading does not need a second full copy of the weights on the accelerator.
 
 ### Attention Backend
 
@@ -161,7 +163,7 @@ remains available on unsupported PyTorch or accelerator configurations.
 
 ### Predicted Video
 
-`--policy.return_predicted_video=true` makes `select_action` also return the predicted camera frames, shown by `lerobot-rollout --display_data=true`. Actions are unchanged. It adds a video denoising pass and a VAE decode per chunk.
+`--policy.return_predicted_video=true` makes `select_action` also return the predicted camera frames, shown by `lerobot-rollout --display_data=true` with the default synchronous engine. Actions are unchanged. It adds a video denoising pass and a VAE decode per chunk.
 
 ### LIBERO Action Toggle
 

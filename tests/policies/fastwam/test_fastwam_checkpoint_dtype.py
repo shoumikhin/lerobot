@@ -18,6 +18,7 @@
 
 import sys
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -30,11 +31,12 @@ pytest.importorskip("diffusers")
 
 from lerobot.configs import parser
 from lerobot.configs.train import TrainPipelineConfig
-from lerobot.policies.factory import make_policy
+from lerobot.inference import FeatureSpec, ObservationSnapshot, PolicyRunner
+from lerobot.policies.factory import make_policy, make_pre_post_processors
 from lerobot.policies.fastwam import modeling_fastwam
 from lerobot.policies.fastwam.configuration_fastwam import FastWAMConfig
 from lerobot.policies.fastwam.modeling_fastwam import FastWAMPolicy
-from lerobot.policies.fastwam.wan import LiteKVFusion
+from lerobot.policies.fastwam.wan import FastWAM, LiteKVFusion
 
 DOT_FLAGS = {
     "action_expert_layers": 1,
@@ -192,6 +194,29 @@ def test_the_recorded_device_and_dtype_follow_the_model(offline_components):
     policy.to("meta")
     assert core.device == torch.device("meta")
     assert core.text_encoder.weight.device == torch.device("cpu")
+
+
+def test_policy_runner_serves_cameras_of_any_size(offline_components, monkeypatch):
+    context = torch.zeros(1, 4, 8), torch.ones(1, 4, dtype=torch.bool)
+    monkeypatch.setattr(FastWAM, "encode_prompt", lambda self, prompt: context)
+    config = tiny_config(dtype=torch.float32, n_action_steps=4)
+    sizes = {"observation.images.top": (48, 64, 3), "observation.images.wrist": (24, 32, 3)}
+    config.set_dataset_feature_metadata(dict.fromkeys(sizes, {"dtype": "image"}) | {"observation.state": {}})
+    policy, pipelines = FastWAMPolicy(config), make_pre_post_processors(config)
+    cameras = [FeatureSpec(name, size, "uint8", kind="rgb", semantics="RGB") for name, size in sizes.items()]
+    state = FeatureSpec("observation.state", (2,), "float32", semantics="joint positions")
+    action = FeatureSpec("action", (3,), "float32", semantics="joint positions")
+    features = (*cameras, state)
+    runner = PolicyRunner(policy, *pipelines, action_interval=0.1, features=features, action_feature=action)
+    snapshot = ObservationSnapshot({f.name: np.zeros(f.shape, f.dtype) for f in features}, 0.0, "pick")
+    assert runner.predict(snapshot).canonical_actions.shape == (4, 3)
+    with pytest.raises(ValueError, match="requires RGB camera inputs"):
+        policy.validate_chunk_input_features((replace(cameras[0], kind="tensor"), cameras[1], state))
+    with pytest.raises(ValueError, match="Tensor feature shape"):
+        policy.validate_chunk_input_features((*cameras, replace(state, shape=(3,))))
+    config.n_obs_steps = 2
+    with pytest.raises(ValueError, match="n_obs_steps=1"):
+        policy.chunk_inference_spec()
 
 
 def test_cli_backbone_conversion_loads_weights_and_trains(offline_components, tmp_path, monkeypatch):
