@@ -349,6 +349,7 @@ class LeKiwi(Robot):
         The relative action magnitude may be clipped depending on the configuration parameter
         `max_relative_target`. In this case, the action sent differs from original action.
         Thus, this function always returns the action actually sent.
+        A base velocity that `action` leaves out is 0.
 
         Raises:
             RobotDeviceNotConnectedError: if robot is not connected.
@@ -358,7 +359,7 @@ class LeKiwi(Robot):
         """
 
         arm_goal_pos = {k: v for k, v in action.items() if k.endswith(".pos")}
-        base_goal_vel = {k: v for k, v in action.items() if k.endswith(".vel")}
+        base_goal_vel = {k: action.get(k, 0.0) for k in ("x.vel", "y.vel", "theta.vel")}
 
         base_wheel_goal_vel = self._body_to_wheel_raw(
             base_goal_vel["x.vel"], base_goal_vel["y.vel"], base_goal_vel["theta.vel"]

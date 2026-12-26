@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 
@@ -47,3 +47,16 @@ def test_lekiwi_calibrates_its_arm_by_hand_and_leaves_its_wheels_at_the_whole_en
         for motor in robot.base_motors
     }
     robot.bus.write_calibration.assert_called_once_with(robot.calibration)
+
+
+def test_lekiwi_stops_its_base_when_a_command_has_no_velocities(tmp_path, monkeypatch):
+    robot = LeKiwi(LeKiwiConfig(port="/dev/null", id="kiwi", calibration_dir=tmp_path, cameras={}))
+    monkeypatch.setattr(robot.bus, "_bus", MagicMock())
+    monkeypatch.setattr(robot.bus, "sync_write", MagicMock())
+
+    robot.send_action({"arm_gripper.pos": 50.0})
+
+    assert robot.bus.sync_write.call_args_list == [
+        call("Goal_Position", {"arm_gripper": 50.0}),
+        call("Goal_Velocity", dict.fromkeys(robot.base_motors, 0)),
+    ]
