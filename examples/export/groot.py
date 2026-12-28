@@ -416,7 +416,7 @@ class GivenKeysValues:
         if attention_mask is not None:
             attention_mask = attn.prepare_attention_mask(attention_mask, sequence_length, batch_size)
             attention_mask = attention_mask.view(batch_size, attn.heads, -1, attention_mask.shape[-1])
-        # The keys and values come from outside the scan's autocast region.
+        # Before PyTorch 2.16, autocast leaves this query in float32 inside a scan that is exported.
         query = attn.to_q(hidden_states).to(key.dtype)
         head_dim = inner_dim // attn.heads
         query, key, value = (

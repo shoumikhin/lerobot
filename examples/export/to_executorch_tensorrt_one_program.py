@@ -15,8 +15,9 @@
 """Export a trained policy as one ExecuTorch program that runs on TensorRT, with no PyTorch at run time.
 
 ACT, SmolVLA and pi0 already have one module. For pi0.5 and GR00T N1.7, the recipe's parts become one module,
-its denoising steps a scan that Torch-TensorRT builds into a TensorRT loop. Torch-TensorRT splits the program
-into engines of at most --max_partition_size_mib of weights. Run it on the board that will run the policy:
+its denoising steps a scan that Torch-TensorRT builds into a TensorRT loop. Torch-TensorRT splits the rest of
+the program into engines of at most --max_partition_size_mib of weights, but the loop is always one engine, of
+about 1.9 GiB for GR00T N1.7. Run it on the board that will run the policy:
 
     python examples/export/to_executorch_tensorrt_one_program.py \\
         --policy.path=lerobot/pi05_base --task="pick up the red block"
@@ -93,7 +94,7 @@ class PI05Chunk(nn.Module):
 
 
 class GrootChunk(nn.Module):
-    """GR00T N1.7's vision and language models, then one scan over all the diffusion blocks per timestep."""
+    """GR00T N1.7's vision and language models, then one scan over the timesteps, which runs the diffusion blocks."""
 
     def __init__(self, parts: dict[str, Part], timesteps: list[int]):
         super().__init__()
@@ -147,8 +148,8 @@ def policy_part(exporter, low_mem) -> Part:
     parts = {}
     for part in exporter.parts():
         if low_mem is not None:
-            # GR00T shares prompt buffers with later parts, so leave the originals on the GPU.
-            # For whole policies the mapper can copy one tensor at a time.
+            # map_weights replaces tensors in place, and GR00T's parts share some, so each part gets its own copies.
+            # A whole policy shares none, so its tensors move one at a time.
             low_mem.map_weights(part.module if part.name == "model" else part.module.cpu())
         parts[part.name] = part
     if "model" in parts:
@@ -363,7 +364,8 @@ def main() -> None:
         "--max_partition_size_mib",
         type=int,
         default=768,
-        help="Most weights in one TensorRT engine, MiB. Smaller fits less memory but runs and builds slower.",
+        help="Most weights in one TensorRT engine, MiB. Smaller fits less memory but runs and builds slower. "
+        "The denoising loop of pi0.5 and GR00T N1.7 is always one engine, whatever its size.",
     )
     own.add_argument("--compile", action="store_true", help=argparse.SUPPRESS)
     args, recipe = parse_args(__doc__, "executorch_tensorrt", (own,))
@@ -371,7 +373,8 @@ def main() -> None:
     if missing:
         raise SystemExit(
             f"This export needs Torch-TensorRT changes that {torch_tensorrt.__version__} lacks: {', '.join(missing)}. "
-            "Torch-TensorRT's main has all of them since December 22, 2026."
+            "Torch-TensorRT's main has all of them since December 22, 2026. Until a release has them, export with "
+            "to_executorch_tensorrt.py."
         )
     from torch_tensorrt.dynamo import low_memory
 
@@ -387,7 +390,7 @@ def main() -> None:
         )
         check_folder(args.output_dir)
         return
-    # Only pi0.5 constructs its modules on meta. The other recipes load real weights to run the test case.
+    # Only pi0.5's loader can map its weights from the checkpoint without loading them first.
     stream = recipe.__name__ == "pi05"
     with low_memory(
         stream_weights_from_disk=stream,

@@ -60,9 +60,9 @@ To run an ONNX-TensorRT export on another board, copy the folder there and rebui
 
 ### One ExecuTorch program
 
-`to_executorch_tensorrt_one_program.py` takes the same arguments as `to_executorch_tensorrt.py` for all five policies. It writes one `policy.pte` per folder. One program can hold several TensorRT engines: `--max_partition_size_mib` sets the weight budget per engine (768 MiB by default), not a limit on total memory.
+`to_executorch_tensorrt_one_program.py` takes the same arguments as `to_executorch_tensorrt.py` for all five policies. It writes one `policy.pte` per folder. One program can hold several TensorRT engines: `--max_partition_size_mib` sets the weight budget per engine (768 MiB by default), not a limit on total memory. The denoising loop of pi0.5 and GR00T N1.7 is always one engine, whatever the budget: about 1.9 GiB of weights for GR00T N1.7.
 
-ACT, SmolVLA and pi0 already have a single module. They load the policy to compute the test actions before moving its weights to disk for compilation. GR00T N1.7 does that one part at a time. For GR00T and pi0.5, the script joins the parts and runs the denoising steps in a TensorRT loop. pi0.5 maps its weights from the checkpoint and needs about 19 GB of free disk for export.
+ACT, SmolVLA and pi0 already have a single module. They load the policy to compute the test actions before moving its weights to disk for compilation. GR00T N1.7 does that one part at a time. For GR00T and pi0.5, the script joins the parts and runs the denoising steps in a TensorRT loop. pi0.5 maps its weights from the checkpoint and needs about 19 GB of free disk for export. Every export writes a copy of the weights and then all engines to the temporary folder, up to about 40 GB for float32 pi0, so set `TMPDIR` to a folder with enough space.
 
 This script needs Torch-TensorRT's `low_memory` block ([pytorch/TensorRT#5005](https://github.com/pytorch/TensorRT/pull/5005)), TensorRT loops ([pytorch/TensorRT#5133](https://github.com/pytorch/TensorRT/pull/5133)) and one engine per ExecuTorch delegate ([pytorch/TensorRT#5170](https://github.com/pytorch/TensorRT/pull/5170)). Torch-TensorRT's main has all three, but it needs a nightly build of PyTorch 2.17, which this branch's `torch<2.17` does not allow yet. No release has all three.
 
