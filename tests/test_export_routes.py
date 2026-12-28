@@ -279,18 +279,166 @@ def test_one_program_export_names_the_missing_changes_before_building(one_progra
     assert not args.output_dir.exists()
 
 
+@pytest.mark.parametrize("recipe", ["act", "smolvla", "generic", "pi05", "groot"])
 def test_one_program_export_compiles_in_its_own_process_then_checks_the_folder(
-    one_program, monkeypatch, tmp_path
+    one_program, monkeypatch, tmp_path, recipe
 ):
     """Like every route, it fails at export time, not first on the robot, when its program misses the test case."""
     main = one_program()["main"]
     args = SimpleNamespace(compile=False, output_dir=tmp_path / "folder", max_partition_size_mib=768)
     events = []
-    monkeypatch.setitem(main.__globals__, "parse_args", lambda *_: (args, SimpleNamespace(__name__="pi05")))
+    monkeypatch.setitem(main.__globals__, "parse_args", lambda *_: (args, SimpleNamespace(__name__=recipe)))
     monkeypatch.setitem(main.__globals__, "check_folder", events.append)
     monkeypatch.setattr(subprocess, "run", lambda command, check: events.append(command[-1]))
     main()
     assert events == ["--compile", tmp_path / "folder"]
+
+
+@pytest.mark.parametrize("recipe", ["act", "generic", "pi05"])
+def test_one_program_compile_maps_weights_and_writes_one_policy(one_program, monkeypatch, tmp_path, recipe):
+    main = one_program()["main"]
+    import torch_tensorrt.dynamo as dynamo
+    from common import Part
+
+    stream = recipe == "pi05"
+    args = SimpleNamespace(compile=True, output_dir=tmp_path, max_partition_size_mib=128)
+    state, noise = torch.ones(2), torch.zeros(2)
+    model = torch.nn.Linear(2, 2)
+    monkeypatch.setattr(model, "cpu", lambda: pytest.fail("map whole policies one tensor at a time"))
+    names = ["observation.state"] if recipe == "act" else ["observation.state", "noise"]
+    inputs = (state,) if recipe == "act" else (state, noise)
+    if stream:
+        parts = [
+            Part("embed", model, (state,), names[:1], ["hidden"]),
+            Part("step", torch.nn.Identity(), (), [], []),
+            Part("actions", torch.nn.Identity(), (), [], ["action"]),
+        ]
+    else:
+        parts = [Part("model", model, inputs, names, ["action"])]
+    parts[0].tensorrt_options = {"decompose_attention": False}
+    exporter = SimpleNamespace(parts=lambda: iter(parts), write=MagicMock(), noise=noise, timesteps=[1.0])
+    module = SimpleNamespace(__name__=recipe, Exporter=lambda args: exporter)
+    monkeypatch.setitem(main.__globals__, "parse_args", lambda *_: (args, module))
+    monkeypatch.setitem(main.__globals__, "exported_program", MagicMock())
+    monkeypatch.setattr(torch.Tensor, "cuda", lambda x: x)
+    low_memory, compile_and_save = MagicMock(), MagicMock()
+    low_mem = low_memory.return_value.__enter__.return_value
+    low_mem.compile_settings = {"release_weights_after_build": True}
+    monkeypatch.setattr(dynamo, "low_memory", low_memory)
+    monkeypatch.setattr(sys.modules["torch_tensorrt"], "compile_and_save", compile_and_save, raising=False)
+    main()
+    low_memory.assert_called_once_with(
+        stream_weights_from_disk=stream, max_partition_size=128 << 20, release_weights_after_build=True
+    )
+    if stream:
+        assert callable(module.load_checkpoint_modules)
+        low_mem.map_weights.assert_not_called()
+    else:
+        low_mem.map_weights.assert_called_once_with(model)
+    compile_and_save.assert_called_once()
+    options = compile_and_save.call_args.kwargs
+    assert options["arg_inputs"] == list(inputs)
+    assert not options["decompose_attention"] and options["release_weights_after_build"]
+    exporter.write.assert_called_once_with(
+        {"policy": {"file": "policy.pte", "inputs": names, "outputs": ["action"]}}
+    )
+
+
+@pytest.mark.parametrize("groups", [[(0, 5)], [(0, 2), (2, 3), (3, 5)]])
+@pytest.mark.parametrize("use_bf16", [False, True])
+def test_groot_one_program_reproduces_the_action_head(one_program, groups, use_bf16, tmp_path):
+    pytest.importorskip("transformers")
+    pytest.importorskip("diffusers")
+    script = one_program()
+    import groot
+    from common import Part, hold_linear_weights_in_bfloat16
+    from transformers.feature_extraction_utils import BatchFeature
+
+    from lerobot.inference.export import ExportInferenceEngine
+    from tests.test_export_recipes import Replay
+    from tests.test_groot_export_split import REAL, constants, tiny_head
+
+    class Vision(torch.nn.Module):
+        def forward(self, image, state):
+            return image, image * 2, state + 1
+
+    class Language(torch.nn.Module):
+        start, last, deepstack_layers = 0, True, [0]
+
+        def forward(self, image, deepstack, task, state, length):
+            return torch.cat((image + deepstack, task[None]), dim=1), state
+
+    class Actions(torch.nn.Module):
+        def forward(self, actions, state):
+            return actions + state[0, :, :4]
+
+    torch.manual_seed(14)
+    head, fixed = tiny_head(), constants()
+    image, state, noise = torch.randn(1, 3, 32), torch.randn(1, 1, 32), torch.randn(3, 4)
+    task, length = fixed["task_embeddings"], fixed["task_length"]
+    with torch.no_grad(), torch.autocast("cpu", torch.bfloat16, enabled=use_bf16):
+        expected = head.get_action_with_features(
+            torch.cat((image + image * 2, task[None]), dim=1)[:, :REAL],
+            state + 1,
+            fixed["embodiment_id"],
+            BatchFeature(
+                {
+                    "image_mask": fixed["image_mask"][:, :REAL],
+                    "backbone_attention_mask": torch.ones(1, REAL, dtype=torch.bool),
+                }
+            ),
+            BatchFeature({}),
+            noise=noise[None],
+        )["action_pred"][0]
+    if use_bf16:
+        hold_linear_weights_in_bfloat16(head)
+    parts = [
+        Part("vision", Vision(), (image, state), ["image", "observation.state"], ["hidden", "deep", "state"]),
+        Part(
+            "language_model_0",
+            Language(),
+            (image, image, task, state, length),
+            ["hidden", "deep", "task_embeddings", "state", "task_length"],
+            ["vl", "state_features"],
+        ),
+        Part("keys_values", groot.GrootKeysValues(head, use_bf16), (image,), ["vl"], []),
+    ]
+    for i, (start, stop) in enumerate(groups):
+        step = groot.GrootStep(head, fixed, start, stop, use_bf16, 1 / 3)
+        parts.append(Part(f"step_{i}", step, (), [], []))
+    parts.append(Part("actions", Actions(), (noise, state), ["x_t", "observation.state"], ["action"]))
+    exporter = SimpleNamespace(
+        parts=lambda: iter(parts), noise=noise, timesteps=[0, 333, 666], task_inputs=(task, length)
+    )
+    policy = script["policy_part"](exporter, MagicMock())
+    assert policy.input_names == ["image", "observation.state", "task_embeddings", "task_length", "noise"]
+    with torch.no_grad():
+        actual = policy.module(*policy.inputs)
+        captured = torch.export.export(policy.module, policy.inputs).module()(*policy.inputs)
+    torch.testing.assert_close(actual, Actions()(expected, state), rtol=0, atol=1e-6)
+    torch.testing.assert_close(captured, actual, rtol=0, atol=1e-6)
+    exporter.args = SimpleNamespace(output_dir=tmp_path, route="executorch_tensorrt", tolerance=1e-6)
+    exporter.folder_config, exporter.tokenizer = MagicMock(), MagicMock()
+    exporter.frame = {"image": image.numpy(), "observation.state": state.numpy()}
+    exporter.image_resize = None
+    exporter.expected_actions = actual.numpy()
+    exporter.prompt = {
+        "tokenizer": "tokenizer.json",
+        "embeddings": "table.safetensors",
+        "text": "{task}",
+        "max_tokens": 2,
+        "task": "pick",
+        "task_ids": [0],
+    }
+    exporter.load_modules = MagicMock()
+    language = exporter.load_modules.return_value._groot_model.backbone.language_model
+    language.get_input_embeddings.return_value.weight = task
+    groot.Exporter.write(
+        exporter, {"policy": {"file": "policy.pte", "inputs": policy.input_names, "outputs": ["action"]}}
+    )
+    info = json.loads((tmp_path / "export.json").read_text())
+    assert info["steps"] == info["timesteps"] == []
+    ExportInferenceEngine(tmp_path, task="pick", programs={"policy": Replay(policy.module)})
 
 
 def test_one_program_export_loads_a_policy_fine_tuned_with_frozen_parts(one_program, tmp_path):

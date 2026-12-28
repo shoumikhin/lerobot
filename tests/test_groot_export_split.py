@@ -233,6 +233,18 @@ def test_language_slices_have_no_data_dependent_shapes(recipe):
     assert not {"aten.masked_scatter.default", "aten.nonzero.default"} & targets
 
 
+def test_first_language_slice_takes_float32_task_rows_with_bfloat16_weights(recipe):
+    """TaskPrompt always supplies float32 rows, even for a bfloat16 embedding table."""
+    text, fixed = tiny_text().bfloat16(), constants()
+    fixed["head_embeds"] = fixed["head_embeds"].bfloat16()
+    part = recipe.GrootLanguageModel(text, tiny_head(), fixed, 0, 1, False, 0).eval()
+    images, task = torch.randn(2, 32).bfloat16(), fixed["task_embeddings"]
+    with torch.no_grad():
+        expected = part(images, task.bfloat16())
+        actual = torch.export.export(part, (images, task)).module()(images, task)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_last_language_slice_encodes_a_float32_state_with_bfloat16_weights(recipe):
     """A checkpoint loaded in bfloat16 with use_bf16 off has bfloat16 weights, but the robot's state is float32."""
     text, head = tiny_text().to(torch.bfloat16), tiny_head().to(torch.bfloat16)
@@ -408,12 +420,13 @@ def test_diffusion_parts_export_to_onnx_and_run_as_chain(recipe, monkeypatch, tm
         deepstack_layers = []
 
         def forward(self, features, task_embeddings, state, task_length):
+            assert task_embeddings.dtype == torch.float32
             return features, state
 
     torch.manual_seed(14)
     head = tiny_head(num_layers=25)
     features, state, noise = torch.randn(1, 5, 32), torch.randn(1, 1, 32), torch.randn(3, 4)
-    text = SimpleNamespace(get_input_embeddings=lambda: torch.nn.Embedding(32, 32))
+    text = SimpleNamespace(get_input_embeddings=lambda: torch.nn.Embedding(32, 32).bfloat16())
     exporter = recipe.Exporter.__new__(recipe.Exporter)
     exporter.__dict__.update(
         policy=SimpleNamespace(_groot_model=SimpleNamespace(backbone=SimpleNamespace(visual=None))),
@@ -507,6 +520,23 @@ def test_diffusion_parts_export_to_onnx_and_run_as_chain(recipe, monkeypatch, tm
     chain.hold({"task_length": np.array([2])})
     actual = chain(features.numpy(), state.numpy(), robot_state, noise.numpy())
     np.testing.assert_allclose(actual, exporter.expected_actions, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("steps", [[], ["step_0", "step_1"]])
+def test_groot_folder_only_replays_timesteps_for_separate_step_programs(recipe, monkeypatch, tmp_path, steps):
+    from unittest.mock import MagicMock
+
+    exporter = MagicMock()
+    exporter.args.output_dir = tmp_path
+    exporter.timesteps = [0, 333, 666]
+    monkeypatch.setattr(recipe, "save_embedding_table", MagicMock())
+    write = MagicMock()
+    monkeypatch.setattr(recipe, "write_folder", write)
+    names = ["vision", *steps, "actions"] if steps else ["policy"]
+    recipe.Exporter.write(exporter, {name: {} for name in names})
+    write.assert_called_once()
+    assert write.call_args.kwargs["steps"] == steps
+    assert write.call_args.kwargs["timesteps"] == (exporter.timesteps if steps else [])
 
 
 def test_part_loader_preserves_precision_without_changing_policy_config(recipe, monkeypatch):

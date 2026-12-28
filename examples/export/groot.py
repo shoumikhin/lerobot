@@ -352,6 +352,7 @@ class GrootLanguageModel(nn.Module):
         with torch.autocast(hidden.device.type, torch.bfloat16, enabled=self.use_bf16):
             if self.start == 0:
                 task_embeddings, *inputs = inputs
+                task_embeddings = task_embeddings.to(self.head_embeds.dtype)
                 text_embeds = torch.cat((self.head_embeds, task_embeddings[None]), dim=1)
                 hidden = place_image_features(
                     text_embeds, hidden.to(text_embeds.dtype), self.image_mask, self.image_rows
@@ -415,7 +416,8 @@ class GivenKeysValues:
         if attention_mask is not None:
             attention_mask = attn.prepare_attention_mask(attention_mask, sequence_length, batch_size)
             attention_mask = attention_mask.view(batch_size, attn.heads, -1, attention_mask.shape[-1])
-        query = attn.to_q(hidden_states)
+        # The keys and values come from outside the scan's autocast region.
+        query = attn.to_q(hidden_states).to(key.dtype)
         head_dim = inner_dim // attn.heads
         query, key, value = (
             x.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2) for x in (query, key, value)
@@ -810,8 +812,12 @@ class Exporter:
         del policy
         head = self.constants["head"]
         self.constants["head_embeds"] = text[:, :head]
-        task_embeddings = F.pad(text[0, head:], (0, 0, 0, self.prompt["max_tokens"] - (text.shape[1] - head)))
+        # TaskPrompt returns float32 rows even when the embedding table is stored in bfloat16.
+        task_embeddings = F.pad(
+            text[0, head:].float(), (0, 0, 0, self.prompt["max_tokens"] - (text.shape[1] - head))
+        )
         task_length = torch.tensor([text.shape[1] - head], device=device())
+        self.task_inputs = (task_embeddings, task_length)
         depth, hidden_name = self.model_config.select_layer, "image_embeds"
         for group, first in enumerate(range(0, depth, LANGUAGE_LAYERS_PER_PROGRAM)):
             stop = min(first + LANGUAGE_LAYERS_PER_PROGRAM, depth)
@@ -937,6 +943,7 @@ class Exporter:
         table = policy._groot_model.backbone.language_model.get_input_embeddings().weight
         save_embedding_table(table, self.args.output_dir / self.prompt["embeddings"])
         del policy, table
+        steps = [name for name in programs if name.startswith("step_")]
         write_folder(
             self.args,
             self.folder_config,
@@ -944,8 +951,8 @@ class Exporter:
             self.noise,
             self.expected_actions,
             programs,
-            steps=[name for name in programs if name.startswith("step_")],
-            timesteps=self.timesteps,
+            steps=steps,
+            timesteps=self.timesteps if steps else [],
             image_resize=self.image_resize,
             prompt=self.prompt,
         )
