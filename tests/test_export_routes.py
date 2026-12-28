@@ -245,7 +245,9 @@ def one_program(monkeypatch, tmp_path):
         return runpy.run_path(str(EXAMPLES / "to_executorch_tensorrt_one_program.py"))
 
     yield load
-    for module in [m for m in sys.modules if m.split(".")[0] in ("torch_tensorrt", "common", "build_engine")]:
+    for module in [
+        m for m in sys.modules if m.split(".")[0] in ("torch_tensorrt", "common", "build_engine", "groot")
+    ]:
         sys.modules.pop(module)
 
 
@@ -410,7 +412,9 @@ def test_groot_one_program_reproduces_the_action_head(one_program, groups, use_b
     exporter = SimpleNamespace(
         parts=lambda: iter(parts), noise=noise, timesteps=[0, 333, 666], task_inputs=(task, length)
     )
-    policy = script["policy_part"](exporter, MagicMock())
+    low_mem = MagicMock()
+    policy = script["policy_part"](exporter, low_mem)
+    assert low_mem.map_weights.call_count == len(parts)
     assert policy.input_names == ["image", "observation.state", "task_embeddings", "task_length", "noise"]
     with torch.no_grad():
         actual = policy.module(*policy.inputs)
