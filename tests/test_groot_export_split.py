@@ -257,6 +257,18 @@ def test_last_language_slice_encodes_a_float32_state_with_bfloat16_weights(recip
     torch.testing.assert_close(state_features, expected, rtol=0, atol=0)
 
 
+def test_first_diffusion_slice_encodes_float32_noise_with_bfloat16_weights(recipe):
+    """The robot's rollout draws its noise in float32 too."""
+    fixed, state = constants(), torch.randn(1, 1, 32, dtype=torch.bfloat16)
+    noise, time = torch.randn(3, 4), torch.tensor([333])
+    step = recipe.GrootStep(tiny_head().bfloat16(), fixed, 0, 1, False, 1 / 3).eval()
+    keys_values = [torch.randn(1, 5, 32, dtype=torch.bfloat16) for _ in range(2)]
+    with torch.no_grad():
+        expected, _ = step(*keys_values, state, noise.bfloat16(), time, fixed["task_length"])
+        hidden, _ = step(*keys_values, state, noise, time, fixed["task_length"])
+    torch.testing.assert_close(hidden, expected, rtol=0, atol=0)
+
+
 def test_vision_wrapper_matches_the_hugging_face_vision_model(recipe):
     torch.manual_seed(14)
     vision = tiny_vision()

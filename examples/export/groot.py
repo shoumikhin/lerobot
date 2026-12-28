@@ -514,7 +514,9 @@ class GrootStep(nn.Module):
             if self.start == 0:
                 state_features, x_t, time = inputs
                 time = time.long()
-                hidden = self.action_encoder(x_t[None], time, self.embodiment_id)
+                # As for the state: the rollout's noise is float32, also when the weights are bfloat16.
+                actions = x_t[None].to(self.action_encoder.W1.W.dtype)
+                hidden = self.action_encoder(actions, time, self.embodiment_id)
                 if self.position_embedding is not None:
                     positions = torch.arange(hidden.shape[1], device=hidden.device)
                     hidden = hidden + self.position_embedding(positions)[None]
